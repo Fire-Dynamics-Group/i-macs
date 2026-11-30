@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link, useParams } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import type {
   BatchSummary,
@@ -14,6 +14,7 @@ import {
   getReportDocxUrl,
   getShearCheck,
   saveBlob,
+  stopBatch,
 } from "../api/client";
 
 const EXPORT_HINTS: Record<ExportMode, string> = {
@@ -56,8 +57,9 @@ export default function BatchProgressPage() {
   const batch = batchQuery.data;
   const isAnalytical =
     !!batch &&
-    batch.total_expected > 0 &&
-    batch.run_count >= batch.total_expected;
+    (batch.status === "stopped" ||
+      batch.status === "complete" ||
+      (batch.total_expected > 0 && batch.run_count >= batch.total_expected));
 
   if (isAnalytical && batch) {
     return <AnalyticalView batch={batch} />;
@@ -74,8 +76,39 @@ function LiveProgressView({
   batchId: string;
   batch: BatchSummary | null;
 }) {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { runs, status, error, total, completed, errors } =
     useSweepEvents(batchId);
+  const [stopping, setStopping] = useState(batch?.status === "stopping");
+  const [stopError, setStopError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (batch?.status === "stopping") setStopping(true);
+  }, [batch?.status]);
+
+  useEffect(() => {
+    if (status === "closed") {
+      queryClient.invalidateQueries({ queryKey: ["batch", batchId] });
+    }
+  }, [status, batchId, queryClient]);
+
+  async function handleStop(andEdit = false) {
+    setStopping(true);
+    setStopError(null);
+    try {
+      const res = await stopBatch(batchId);
+      if (!res.stopping) {
+        await queryClient.invalidateQueries({ queryKey: ["batch", batchId] });
+      }
+      if (andEdit) {
+        navigate(`/?from_batch=${encodeURIComponent(batchId)}`);
+      }
+    } catch (e) {
+      setStopping(false);
+      setStopError(e instanceof Error ? e.message : String(e));
+    }
+  }
 
   const candidateNames = useMemo(
     () => VARYABLE_PARAMS.map((p) => p.name),
@@ -102,22 +135,42 @@ function LiveProgressView({
       <Link to="/runs" className="text-sm text-blue-700 hover:underline">
         ← Back to history
       </Link>
-      <h1 className="mt-2 text-2xl font-semibold tracking-tight">
-        {batch ? batchLabel(batch) : `Batch ${batchId}`}
-      </h1>
-      <p className="text-xs text-slate-500">
-        {batch?.project_name?.trim() && (
-          <>
-            <span className="font-medium text-slate-700">
-              {batch.project_name}
-            </span>
+      <header className="mt-2 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">
+            {batch ? batchLabel(batch) : `Batch ${batchId}`}
+          </h1>
+          <p className="text-xs text-slate-500">
+            {batch?.project_name?.trim() && (
+              <>
+                <span className="font-medium text-slate-700">
+                  {batch.project_name}
+                </span>
+                {" · "}
+              </>
+            )}
+            <span className="font-mono">{batchId}</span>
             {" · "}
-          </>
-        )}
-        <span className="font-mono">{batchId}</span>
-        {" · "}
-        {headerStatus}
-      </p>
+            {stopping ? "Stopping…" : headerStatus}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => handleStop(false)}
+            disabled={stopping || status === "closed"}
+            className="rounded-md border border-amber-300 bg-amber-50 px-3 py-1.5 text-sm font-medium text-amber-800 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {stopping ? "Stopping…" : "Stop batch"}
+          </button>
+          <Link
+            to={`/?from_batch=${encodeURIComponent(batchId)}`}
+            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Edit &amp; rerun
+          </Link>
+        </div>
+      </header>
 
       <section className="mt-4 rounded-md border border-slate-200 bg-white p-4 shadow-sm">
         <div className="flex items-baseline justify-between text-sm">
@@ -132,10 +185,30 @@ function LiveProgressView({
         </div>
         <div className="mt-2 h-2 w-full overflow-hidden rounded bg-slate-100">
           <div
-            className={`h-full ${status === "error" ? "bg-rose-600" : "bg-blue-600"}`}
+            className={`h-full ${status === "error" ? "bg-rose-600" : stopping ? "bg-amber-500" : "bg-blue-600"}`}
             style={{ width: `${total ? percent : 0}%` }}
           />
         </div>
+        {stopping && (
+          <p className="mt-2 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            Stopping after current run — completed runs are kept.
+          </p>
+        )}
+        {!stopping && errors > 0 && status !== "closed" && (
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+            <span>
+              {errors} run{errors === 1 ? "" : "s"} failed — stop early or edit inputs to restart from run 1.
+            </span>
+            <button
+              type="button"
+              onClick={() => handleStop(true)}
+              className="rounded bg-rose-700 px-2.5 py-1 font-medium text-white hover:bg-rose-600"
+            >
+              Stop &amp; edit inputs
+            </button>
+          </div>
+        )}
+        {stopError && <p className="mt-2 text-xs text-rose-700">{stopError}</p>}
         {error && <p className="mt-2 text-xs text-rose-700">{error}</p>}
       </section>
 
@@ -254,7 +327,14 @@ function AnalyticalView({ batch }: { batch: BatchSummary }) {
         ← Back to history
       </Link>
       <header className="mt-2 flex flex-wrap items-baseline justify-between gap-3">
-        <BatchHeading batch={batch} />
+        <div>
+          <BatchHeading batch={batch} />
+          {batch.status === "stopped" && (
+            <p className="mt-1 inline-block rounded bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 border border-amber-200">
+              Stopped early ({batch.run_count} of {batch.total_expected} runs kept)
+            </p>
+          )}
+        </div>
         <div className="flex items-center gap-2">
           <div className="flex items-stretch overflow-hidden rounded-md bg-slate-200">
             <label className="sr-only" htmlFor="export-mode">

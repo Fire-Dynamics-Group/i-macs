@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS batches (
     name TEXT,
     project_name TEXT,
     frc_import_id TEXT,
+    status TEXT,
     device_name TEXT,
     app_version TEXT,
     synced_at TEXT
@@ -255,7 +256,7 @@ class ResultsDB:
             self.conn.execute("ALTER TABLE batches ADD COLUMN config_json TEXT")
         # Naming + .frc provenance. Legacy batches keep NULLs; the API falls
         # back to the short batch_id for display.
-        for col in ("name", "project_name", "frc_import_id"):
+        for col in ("name", "project_name", "frc_import_id", "status"):
             if col not in batches_cols:
                 self.conn.execute(f"ALTER TABLE batches ADD COLUMN {col} TEXT")
         # Sync-provenance columns (#11). Order matters: add uuid as plain TEXT,
@@ -590,7 +591,8 @@ class ResultsDB:
                      config_json: Optional[str] = None,
                      name: Optional[str] = None,
                      project_name: Optional[str] = None,
-                     frc_import_id: Optional[str] = None):
+                     frc_import_id: Optional[str] = None,
+                     status: Optional[str] = "running"):
         """Record batch metadata. config_json holds the full sweep spec JSON
         used by the dashboard to (a) derive varying/fixed params for display
         and (b) hydrate the form for *Rerun batch* (slice 2).
@@ -600,14 +602,23 @@ class ResultsDB:
         now = datetime.now(timezone.utc).isoformat()
         self.conn.execute(
             "INSERT INTO batches (batch_id, created_at, mode, total_expected, "
-            "config_json, name, project_name, frc_import_id, "
+            "config_json, name, project_name, frc_import_id, status, "
             "device_name, app_version, synced_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (batch_id, now, mode, total_expected, config_json,
              _blank_to_none(name), _blank_to_none(project_name), frc_import_id,
-             self._device_name, self._app_version, None),
+             status, self._device_name, self._app_version, None),
         )
         self.conn.commit()
+
+    def update_batch_status(self, batch_id: str, status: str) -> bool:
+        """Update a batch's lifecycle status ('running' | 'stopping' | 'stopped' | 'complete')."""
+        cur = self.conn.execute(
+            "UPDATE batches SET status = ? WHERE batch_id = ?",
+            (status, batch_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def rename_batch(self, batch_id: str, name: Optional[str] = None,
                      project_name: Optional[str] = None) -> bool:
@@ -721,7 +732,8 @@ class ResultsDB:
                    b.name, b.project_name, b.frc_import_id,
                    COUNT(r.id) AS run_count,
                    SUM(CASE WHEN {_pass_where('r')} THEN 1 ELSE 0 END) AS pass_count,
-                   SUM(CASE WHEN r.error IS NOT NULL THEN 1 ELSE 0 END) AS error_count
+                   SUM(CASE WHEN r.error IS NOT NULL THEN 1 ELSE 0 END) AS error_count,
+                   b.status
             FROM batches b
             LEFT JOIN runs r ON r.batch_id = b.batch_id
             GROUP BY b.batch_id
@@ -745,6 +757,7 @@ class ResultsDB:
                 "run_count": row[8] or 0,
                 "pass_count": row[9] or 0,
                 "error_count": row[10] or 0,
+                "status": row[11],
             }
             for row in cursor.fetchall()
         ]

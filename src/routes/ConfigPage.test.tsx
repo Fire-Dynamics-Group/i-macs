@@ -58,13 +58,13 @@ function installFetchMock() {
   });
 }
 
-function renderPage() {
+function renderPage(initialPath = "/") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={["/"]}>
+      <MemoryRouter initialEntries={[initialPath]}>
         <Routes>
           <Route path="/" element={<ConfigPage />} />
         </Routes>
@@ -355,5 +355,118 @@ describe("ConfigPage — naming and .frc provenance", () => {
         frc_import_id: "sha256hash",
       }),
     );
+  });
+
+  it("tracks modified fields and supports reset when hydrated via ?from_batch", async () => {
+    const user = userEvent.setup();
+    fetchMock.mockImplementation((url: string) => {
+      if (String(url).includes("/api/batches/b1")) {
+        return Promise.resolve(
+          jsonResponse({
+            batch_id: "b1",
+            created_at: "2026-04-01T12:00:00+00:00",
+            mode: "sweep",
+            sampling: "paired",
+            status: "stopped",
+            name: "Stopped Sweep",
+            total_expected: 10,
+            run_count: 2,
+            pass_count: 0,
+            fail_count: 0,
+            error_count: 2,
+            varying_params: { qf: [400, 500] },
+            fixed_params: { span1: 9, u_sec_fy: "275" },
+          }),
+        );
+      }
+      if (String(url).includes("/api/healthz")) {
+        return Promise.resolve(
+          jsonResponse({ ok: true, macs_installed: true, com: true }),
+        );
+      }
+      if (String(url).includes("/api/custom-sections")) {
+        return Promise.resolve(jsonResponse([]));
+      }
+      if (String(url).includes("/api/ref-data")) {
+        return Promise.resolve(
+          jsonResponse({ sections: {}, decks: {}, meshes: {}, defaults: {} }),
+        );
+      }
+      return Promise.resolve(jsonResponse({ projects: [] }));
+    });
+
+    renderPage("/?from_batch=b1");
+
+    const banner = await screen.findByTestId("duplicate-run-banner");
+    expect(banner).toHaveTextContent(/stopped sweep/i);
+    expect(banner).toHaveTextContent(/0 fields modified/i);
+
+    const spanInput = screen.getByRole("spinbutton", {
+      name: /span 1/i,
+    }) as HTMLInputElement;
+    expect(spanInput).toHaveValue(9);
+
+    await user.clear(spanInput);
+    await user.type(spanInput, "12");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("duplicate-run-banner")).toHaveTextContent(
+        /1 field modified/i,
+      );
+    });
+    expect(screen.getByTestId("modified-badge-span1")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /reset all changes/i }));
+    await waitFor(() => {
+      expect(spanInput).toHaveValue(9);
+      expect(screen.getByTestId("duplicate-run-banner")).toHaveTextContent(
+        /0 fields modified/i,
+      );
+    });
+  });
+
+  it("hydrates LHS varying_params min/max into range when ?from_batch is an LHS batch", async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (String(url).includes("/api/batches/b_lhs")) {
+        return Promise.resolve(
+          jsonResponse({
+            batch_id: "b_lhs",
+            created_at: "2026-04-01T12:00:00+00:00",
+            mode: "lhs",
+            sampling: "lhs",
+            status: "stopped",
+            name: "LHS Batch",
+            total_expected: 20,
+            run_count: 3,
+            pass_count: 0,
+            fail_count: 0,
+            error_count: 3,
+            varying_params: { qf: { min: 300, max: 600 } },
+            fixed_params: { span1: 9 },
+          }),
+        );
+      }
+      if (String(url).includes("/api/healthz")) {
+        return Promise.resolve(
+          jsonResponse({ ok: true, macs_installed: true, com: true }),
+        );
+      }
+      if (String(url).includes("/api/custom-sections")) {
+        return Promise.resolve(jsonResponse([]));
+      }
+      if (String(url).includes("/api/ref-data")) {
+        return Promise.resolve(
+          jsonResponse({ sections: {}, decks: {}, meshes: {}, defaults: {} }),
+        );
+      }
+      return Promise.resolve(jsonResponse({ projects: [] }));
+    });
+
+    renderPage("/?from_batch=b_lhs");
+
+    await screen.findByTestId("duplicate-run-banner");
+    // The Fire Load (qf) varying parameter checkbox should be checked.
+    const qfChip = screen.getByRole("checkbox", { name: /fire load/i });
+    expect(qfChip).toBeChecked();
   });
 });

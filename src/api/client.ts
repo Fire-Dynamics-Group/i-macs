@@ -255,6 +255,8 @@ export interface BatchSummary {
   project_name?: string | null;
   /** The .frc this batch was seeded from, or null if configured by hand. */
   frc?: FrcRef | null;
+  /** Lifecycle status: "running" | "stopping" | "stopped" | "complete" | null (legacy). */
+  status?: "running" | "stopping" | "stopped" | "complete" | null;
   total_expected: number;
   run_count: number;
   pass_count: number;
@@ -344,6 +346,12 @@ export function listRuns(opts: { batchId?: string } = {}): Promise<RunsListRespo
 
 export const getBatch = (batchId: string) =>
   getJson<BatchSummary>(`/api/batches/${encodeURIComponent(batchId)}`);
+
+export const stopBatch = (batchId: string) =>
+  postJson<{ stopping: boolean; status: string }>(
+    `/api/batches/${encodeURIComponent(batchId)}/stop`,
+    {},
+  );
 
 /** Relabel a batch. Omitted fields are left untouched; an empty string clears
  *  one back to the short-id fallback. */

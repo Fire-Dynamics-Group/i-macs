@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useForm, Controller, type SubmitHandler } from "react-hook-form";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -71,14 +71,22 @@ const SH_CON_INFO = (
   </>
 );
 
-/** Label text with an optional "● Imported from .frc" blue dot. */
+const ModifiedFieldsContext = createContext<
+  (name: keyof FormValues) => boolean
+>(() => false);
+
+/** Label text with an optional "● Imported from .frc" blue dot or amber "Modified" pill. */
 function FieldLabel({
   children,
   imported,
+  fieldName,
 }: {
   children: React.ReactNode;
   imported?: boolean;
+  fieldName?: keyof FormValues;
 }) {
+  const isModified = useContext(ModifiedFieldsContext);
+  const modified = fieldName ? isModified(fieldName) : false;
   return (
     <span className="text-sm font-medium text-slate-700">
       {imported && (
@@ -91,6 +99,14 @@ function FieldLabel({
       )}
       {children}
       {imported && <span className="sr-only"> (imported from .frc)</span>}
+      {modified && (
+        <span
+          data-testid={`modified-badge-${String(fieldName)}`}
+          className="ml-1.5 rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800"
+        >
+          Modified
+        </span>
+      )}
     </span>
   );
 }
@@ -113,7 +129,7 @@ const numberField = (
           forward its click to the input. */}
       <span className="flex items-center">
         <label htmlFor={id}>
-          <FieldLabel imported={imported}>{label}</FieldLabel>
+          <FieldLabel imported={imported} fieldName={name}>{label}</FieldLabel>
         </label>
         {info && <InfoTip label={label}>{info}</InfoTip>}
       </span>
@@ -338,6 +354,10 @@ export default function ConfigPage() {
   // mode + populate the varying spec. Banner-text state ("source label")
   // captures the displayed source so the banner persists past a refetch.
   const [hydrationSource, setHydrationSource] = useState<string | null>(null);
+  const [hydratedBaseline, setHydratedBaseline] = useState<{
+    values: FormValues;
+    varying: Record<string, ValueSource>;
+  } | null>(null);
 
   useEffect(() => {
     if (!refDataQuery.data) return;
@@ -348,6 +368,7 @@ export default function ConfigPage() {
     reset(values);
     setMode("single");
     setVarying({});
+    setHydratedBaseline({ values, varying: {} });
     setHydrationSource(`run #${fromRunId}`);
   }, [fromRunId, fromRunQuery.data, refDataQuery.data, reset]);
 
@@ -356,11 +377,12 @@ export default function ConfigPage() {
     if (fromBatchId === null || !fromBatchQuery.data) return;
     if (seededRef.current === `batch:${fromBatchId}`) return;
     seededRef.current = `batch:${fromBatchId}`;
-    hydrateFormFromBatch(fromBatchQuery.data, refDataQuery.data, {
+    const baseline = hydrateFormFromBatch(fromBatchQuery.data, refDataQuery.data, {
       reset,
       setVarying,
       setMode,
     });
+    setHydratedBaseline(baseline);
     // Carry the source batch's labels + .frc link forward — a rerun belongs to
     // the same project and the same original file.
     setProjectName(fromBatchQuery.data.project_name ?? "");
@@ -408,6 +430,7 @@ export default function ConfigPage() {
 
   const dismissBanner = () => {
     setHydrationSource(null);
+    setHydratedBaseline(null);
     setFrcImportSource(null);
     setFrcUnknownFields({});
     setImportedFields(new Set());
@@ -620,6 +643,22 @@ export default function ConfigPage() {
   >;
   const isImported = (name: keyof FormValues): boolean =>
     importedFields.has(name) && !dirtyFields[name];
+  const isModified = (name: keyof FormValues): boolean =>
+    hydratedBaseline !== null && Boolean(dirtyFields[name]);
+  const varyingModified =
+    hydratedBaseline !== null &&
+    JSON.stringify(varying) !== JSON.stringify(hydratedBaseline.varying);
+  const modifiedCount =
+    (hydratedBaseline
+      ? Object.values(dirtyFields).filter(Boolean).length +
+        (varyingModified ? 1 : 0)
+      : 0);
+
+  const resetAllChanges = () => {
+    if (!hydratedBaseline) return;
+    reset(hydratedBaseline.values);
+    setVarying(hydratedBaseline.varying);
+  };
 
   if (refDataQuery.isLoading) {
     return <div className="p-8 text-slate-600">Loading reference data…</div>;
@@ -785,22 +824,40 @@ export default function ConfigPage() {
       {hydrationSource && (
         <div
           data-testid="duplicate-run-banner"
-          className="mb-4 flex items-start justify-between gap-3 rounded-md border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900"
+          className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900"
         >
           <span>
             Duplicated from {hydrationSource} — edit any field and run.
+            {hydratedBaseline && (
+              <span className="ml-2 font-medium text-blue-800">
+                ({modifiedCount} field{modifiedCount === 1 ? "" : "s"} modified)
+              </span>
+            )}
           </span>
-          <button
-            type="button"
-            aria-label="Dismiss"
-            onClick={dismissBanner}
-            className="rounded p-0.5 text-blue-700 hover:bg-blue-100"
-          >
-            ×
-          </button>
+          <div className="flex items-center gap-2">
+            {hydratedBaseline && (
+              <button
+                type="button"
+                onClick={resetAllChanges}
+                disabled={modifiedCount === 0}
+                className="rounded border border-blue-300 bg-white px-2.5 py-0.5 text-xs font-medium text-blue-800 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Reset all changes
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="Dismiss"
+              onClick={dismissBanner}
+              className="rounded p-0.5 text-blue-700 hover:bg-blue-100"
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
 
+      <ModifiedFieldsContext.Provider value={isModified}>
       <form
         onSubmit={handleSubmit(onSubmit)}
         // Let react-hook-form own validation: without this the browser blocks
@@ -1071,6 +1128,7 @@ export default function ConfigPage() {
           </button>
         </div>
       </form>
+      </ModifiedFieldsContext.Provider>
     </div>
   );
 }
@@ -1092,7 +1150,7 @@ function hydrateFormFromBatch(
     setVarying: React.Dispatch<React.SetStateAction<Record<string, ValueSource>>>;
     setMode: React.Dispatch<React.SetStateAction<"single" | "sweep">>;
   },
-) {
+): { values: FormValues; varying: Record<string, ValueSource> } {
   // Fixed params from the stored config are form-shaped already (the
   // sweep-submit handler stores request_body verbatim). Merge them on top
   // of the sidecar defaults via the standard FormValues seed.
@@ -1115,24 +1173,37 @@ function hydrateFormFromBatch(
   // in from `fixed` if present.
   const fy = (key: string, fallback: string) =>
     (fixed[key] as string | number | undefined)?.toString() ?? fallback;
-  api.reset({
+  const mergedValues: FormValues = {
     ...values,
     u_sec_fy: fy("u_sec_fy", String(defaults.fy5 ?? "355")),
     side_a_fy: fy("side_a_fy", String(defaults.fy1 ?? "355")),
     side_b_fy: fy("side_b_fy", String(defaults.fy2 ?? "355")),
     side_c_fy: fy("side_c_fy", String(defaults.fy3 ?? "355")),
     side_d_fy: fy("side_d_fy", String(defaults.fy4 ?? "355")),
-  });
+  };
+  api.reset(mergedValues);
 
-  // Varying spec: convert each `name: values[]` entry into a `list` ValueSource.
+  // Varying spec: paired arrays become `list` entries; LHS distribution
+  // descriptors ({min, max}) become `range` entries so the user keeps their
+  // varying parameters and can tweak them cleanly.
   const next: Record<string, ValueSource> = {};
   for (const [name, raw] of Object.entries(batch.varying_params ?? {})) {
     if (Array.isArray(raw) && raw.every((v) => typeof v === "number")) {
       next[name] = { list: raw as number[] };
+    } else if (raw && typeof raw === "object") {
+      const desc = raw as { min?: unknown; max?: unknown };
+      if (typeof desc.min === "number" && typeof desc.max === "number") {
+        const span = desc.max - desc.min;
+        const step = span > 0 ? Number((span / 4).toPrecision(3)) : 1;
+        next[name] = { range: { min: desc.min, max: desc.max, step } };
+      } else {
+        next[name] = {};
+      }
     }
   }
   api.setVarying(next);
   api.setMode("sweep");
+  return { values: mergedValues, varying: next };
 }
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
