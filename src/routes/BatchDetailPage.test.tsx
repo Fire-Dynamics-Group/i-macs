@@ -488,3 +488,52 @@ describe("BatchProgressPage — results download", () => {
     ).toBeInTheDocument();
   });
 });
+
+describe("BatchProgressPage — stop & edit-rerun", () => {
+  it("renders Stop batch and Edit & rerun on the live-progress view", async () => {
+    mockResponses({ batch: IN_FLIGHT_BATCH });
+    renderPage();
+
+    expect(
+      await screen.findByRole("button", { name: /stop batch/i }),
+    ).toBeInTheDocument();
+    const editLink = screen.getByRole("link", { name: /edit & rerun/i });
+    expect(editLink).toHaveAttribute("href", "/?from_batch=BATCH123");
+  });
+
+  it("posts to /api/batches/:id/stop and shows stopping state", async () => {
+    mockResponses({ batch: IN_FLIGHT_BATCH });
+    const baseImpl = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/batches/BATCH123/stop") && init?.method === "POST") {
+        return Promise.resolve(jsonResponse({ stopping: true, status: "stopping" }));
+      }
+      return baseImpl(url, init);
+    });
+
+    renderPage();
+    const stopBtn = await screen.findByRole("button", { name: /stop batch/i });
+    fireEvent.click(stopBtn);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining("/api/batches/BATCH123/stop"),
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+    expect(
+      await screen.findByText(/stopping after current run/i),
+    ).toBeInTheDocument();
+  });
+
+  it("renders AnalyticalView with Stopped early badge when status is stopped even if run_count < total_expected", async () => {
+    mockResponses({
+      batch: { ...IN_FLIGHT_BATCH, status: "stopped" },
+    });
+    renderPage();
+
+    expect(await screen.findByText(/stopped early/i)).toBeInTheDocument();
+    const rerun = screen.getByRole("link", { name: /rerun batch/i });
+    expect(rerun).toHaveAttribute("href", "/?from_batch=BATCH123");
+  });
+});

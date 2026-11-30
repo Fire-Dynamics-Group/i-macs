@@ -47,6 +47,27 @@ describe("api/client", () => {
     expect(fetchMock).toHaveBeenCalledWith("http://127.0.0.1:8765/healthz");
   });
 
+  it("prefers Tauri get_sidecar_port over VITE_SIDECAR_URL when __TAURI_INTERNALS__ is present", async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    vi.mocked(invoke).mockResolvedValueOnce(64615);
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    vi.stubEnv("VITE_SIDECAR_URL", "http://127.0.0.1:8765");
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ sidecar: "alive", macs_installed: true, macs_version: null }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    try {
+      await fetchHealth();
+      expect(fetchMock).toHaveBeenCalledWith("http://127.0.0.1:64615/healthz");
+    } finally {
+      delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("hits /api/ref-data and decodes the response shape", async () => {
     fetchMock.mockResolvedValueOnce(
       new Response(

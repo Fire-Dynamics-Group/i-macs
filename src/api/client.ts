@@ -11,21 +11,25 @@ let cachedBase: string | null = null;
 
 async function baseUrl(): Promise<string> {
   if (cachedBase !== null) return cachedBase;
+  // Tauri runtime (dev or packaged): always ask the Tauri shell for the
+  // sidecar's dynamic port via IPC so .env.development's VITE_SIDECAR_URL
+  // never overrides Tauri's own spawned sidecar.
+  if (typeof window !== "undefined" && Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__)) {
+    try {
+      const port = await invoke<number>("get_sidecar_port");
+      cachedBase = `http://127.0.0.1:${port}`;
+      return cachedBase;
+    } catch {
+      /* fall through to browser/env fallback */
+    }
+  }
   // Browser dev (no Tauri runtime — e.g. viewing over a VS Code tunnel):
   // talk to an explicit sidecar URL instead of the get_sidecar_port IPC.
-  // Unset in the packaged desktop app, so production still uses the IPC.
   const envBase = (import.meta as unknown as {
     env?: Record<string, string | undefined>;
   }).env?.VITE_SIDECAR_URL;
   if (envBase) {
     cachedBase = envBase.replace(/\/+$/, "");
-  } else if (typeof window !== "undefined" && Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__)) {
-    try {
-      const port = await invoke<number>("get_sidecar_port");
-      cachedBase = `http://127.0.0.1:${port}`;
-    } catch {
-      cachedBase = "http://127.0.0.1:8765";
-    }
   } else {
     cachedBase = "http://127.0.0.1:8765";
   }
@@ -255,6 +259,8 @@ export interface BatchSummary {
   project_name?: string | null;
   /** The .frc this batch was seeded from, or null if configured by hand. */
   frc?: FrcRef | null;
+  /** Lifecycle status: "running" | "stopping" | "stopped" | "complete" | null (legacy). */
+  status?: "running" | "stopping" | "stopped" | "complete" | null;
   total_expected: number;
   run_count: number;
   pass_count: number;
@@ -344,6 +350,12 @@ export function listRuns(opts: { batchId?: string } = {}): Promise<RunsListRespo
 
 export const getBatch = (batchId: string) =>
   getJson<BatchSummary>(`/api/batches/${encodeURIComponent(batchId)}`);
+
+export const stopBatch = (batchId: string) =>
+  postJson<{ stopping: boolean; status: string }>(
+    `/api/batches/${encodeURIComponent(batchId)}/stop`,
+    {},
+  );
 
 /** Relabel a batch. Omitted fields are left untouched; an empty string clears
  *  one back to the short-id fallback. */

@@ -1,12 +1,13 @@
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import type { BatchSummary, Run } from "../api/client";
 import {
   fetchStats,
   listBatches,
   listUngroupedRuns,
+  stopBatch,
 } from "../api/client";
 import { batchLabel, frcLabel } from "../lib/batchLabel";
 
@@ -18,6 +19,7 @@ function runStatus(run: Run): RunStatus {
 }
 
 function inflightBatch(b: BatchSummary): boolean {
+  if (b.status === "stopped" || b.status === "complete") return false;
   return b.run_count < (b.total_expected ?? 0);
 }
 
@@ -278,6 +280,8 @@ function BatchesSection({
   batches: BatchSummary[];
   isError: boolean;
 }) {
+  const queryClient = useQueryClient();
+  const [stoppingId, setStoppingId] = useState<string | null>(null);
   // Project filter. Batches predating the naming feature have no project, so
   // "All projects" must stay the default or existing history disappears.
   const [projectFilter, setProjectFilter] = useState("");
@@ -341,6 +345,7 @@ function BatchesSection({
               <th className="px-4 py-2 text-left font-medium text-slate-700">Varying</th>
               <th className="px-4 py-2 text-left font-medium text-slate-700">Progress</th>
               <th className="px-4 py-2 text-left font-medium text-slate-700">Pass / Fail / Error</th>
+              <th className="px-4 py-2 text-right font-medium text-slate-700">Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -400,6 +405,41 @@ function BatchesSection({
                   <span className="text-amber-700">{b.fail_count}</span>
                   {" / "}
                   <span className="text-rose-700">{b.error_count}</span>
+                </td>
+                <td className="px-4 py-1.5 text-right whitespace-nowrap">
+                  <div className="inline-flex items-center gap-2">
+                    {b.status === "stopped" && (
+                      <span className="rounded bg-amber-50 px-1.5 py-0.5 text-xs font-medium text-amber-800 border border-amber-200">
+                        Stopped
+                      </span>
+                    )}
+                    {inflightBatch(b) && (
+                      <button
+                        type="button"
+                        disabled={stoppingId === b.batch_id || b.status === "stopping"}
+                        onClick={async () => {
+                          setStoppingId(b.batch_id);
+                          try {
+                            await stopBatch(b.batch_id);
+                            await queryClient.invalidateQueries({ queryKey: ["batches"] });
+                          } finally {
+                            setStoppingId(null);
+                          }
+                        }}
+                        className="rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                      >
+                        {stoppingId === b.batch_id || b.status === "stopping" ? "Stopping…" : "Stop"}
+                      </button>
+                    )}
+                    {(b.sampling === "paired" || b.sampling === "lhs") && (
+                      <Link
+                        to={`/?from_batch=${encodeURIComponent(b.batch_id)}`}
+                        className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        Edit &amp; rerun
+                      </Link>
+                    )}
+                  </div>
                 </td>
               </tr>
             ))}

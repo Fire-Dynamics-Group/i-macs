@@ -2168,3 +2168,132 @@ class TestPdfEvidenceEndpoints:
         resp = client.post(f"/api/batches/{batch_id}/pdf-evidence/reset", json={})
 
         assert resp.status_code == 409
+
+
+class TestBatchStop:
+    def test_stop_unknown_batch_returns_404(self, client, use_tmp_db):
+        resp = client.post("/api/batches/does-not-exist/stop")
+        assert resp.status_code == 404
+
+    def test_stop_stale_running_batch_marks_stopped(self, client, use_tmp_db):
+        from macs_automation.db import ResultsDB
+        db = ResultsDB(use_tmp_db)
+        try:
+            db.insert_batch("b_stale", mode="sweep", total_expected=10)
+        finally:
+            db.close()
+        resp = client.post("/api/batches/b_stale/stop")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "stopped"
+        batch = client.get("/api/batches/b_stale").json()
+        assert batch["status"] == "stopped"
+
+    def test_stop_active_sweep_halts_after_current_run_and_keeps_results(
+        self, client, use_tmp_db, monkeypatch
+    ):
+        import threading
+        import time
+        from macs_automation import app as app_mod
+
+        started = threading.Event()
+        release_first = threading.Event()
+        calls = []
+
+        def fake_run_single(params, sections_db):
+            calls.append(params)
+            if len(calls) == 1:
+                started.set()
+                release_first.wait(timeout=5)
+            return {
+                "TempSteel": [20.0, 500.0],
+                "TempTime": [0.0, 60.0],
+                "Capacity": [100.0, 80.0],
+                "AppliedLoad": [50.0, 50.0],
+                "Deflection": [1.0, 10.0],
+                "CriticalTemp": 600.0,
+                "CriticalTime": 60.0,
+            }
+
+        monkeypatch.setattr(app_mod, "_run_single_com", fake_run_single)
+        monkeypatch.setattr(app_mod, "COM_RUN_DELAY", 0.0)
+
+        events = []
+        monkeypatch.setattr(
+            app_mod.sweep_broker, "publish", lambda ev: events.append(ev)
+        )
+
+        resp = client.post(
+            "/api/sweeps",
+            json={
+                "fixed": {},
+                "sweep": {"span": [6.0, 7.0, 8.0, 9.0, 10.0]},
+            },
+        )
+        assert resp.status_code == 200
+        batch_id = resp.json()["batch_id"]
+
+        assert started.wait(timeout=3), "first run never started"
+        try:
+            stop_resp = client.post(f"/api/batches/{batch_id}/stop")
+            assert stop_resp.status_code == 200
+            assert stop_resp.json()["stopping"] is True
+
+            # Status endpoint reports stopping while first run is in flight.
+            assert client.get("/api/sweeps/status").json()["stopping"] is True
+        finally:
+            release_first.set()
+
+        # Wait for background thread to exit cleanly.
+        for _ in range(50):
+            if not client.get("/api/sweeps/status").json()["active"]:
+                break
+            time.sleep(0.02)
+
+        assert len(calls) == 1
+        batch = client.get(f"/api/batches/{batch_id}").json()
+        assert batch["status"] == "stopped"
+        assert batch["run_count"] == 1
+        assert batch["total_expected"] == 5
+
+        done_events = [e for e in events if e.get("type") == "batch_done"]
+        assert len(done_events) == 1
+        assert done_events[0]["stopped"] is True
+
+    def test_completed_sweep_marks_status_complete(
+        self, client, use_tmp_db, monkeypatch
+    ):
+        import time
+        from macs_automation import app as app_mod
+
+        monkeypatch.setattr(
+            app_mod,
+            "_run_single_com",
+            lambda params, sections_db: {
+                "TempSteel": [20.0, 500.0],
+                "TempTime": [0.0, 60.0],
+                "Capacity": [100.0, 80.0],
+                "AppliedLoad": [50.0, 50.0],
+                "Deflection": [1.0, 10.0],
+                "CriticalTemp": 600.0,
+                "CriticalTime": 60.0,
+            },
+        )
+        monkeypatch.setattr(app_mod, "COM_RUN_DELAY", 0.0)
+
+        resp = client.post(
+            "/api/sweeps",
+            json={"fixed": {}, "sweep": {"span": [6.0, 7.0]}},
+        )
+        assert resp.status_code == 200
+        batch_id = resp.json()["batch_id"]
+
+        for _ in range(50):
+            if not client.get("/api/sweeps/status").json()["active"]:
+                break
+            time.sleep(0.02)
+
+        batch = client.get(f"/api/batches/{batch_id}").json()
+        assert batch["status"] == "complete"
+        assert batch["run_count"] == 2
+

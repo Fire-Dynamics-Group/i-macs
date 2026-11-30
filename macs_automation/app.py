@@ -332,6 +332,8 @@ def _detect_varying_columns(runs: list[dict]) -> tuple[list[str], list[tuple[str
 # ─── Sweep state (in-memory, shared across threads) ──────────────────────────
 _sweep_state = {
     "active": False,
+    "batch_id": None,
+    "stopping": False,
     "total": 0,
     "completed": 0,
     "errors": 0,
@@ -340,6 +342,7 @@ _sweep_state = {
     "mode": None,
 }
 _sweep_lock = threading.Lock()
+_sweep_stop_event = threading.Event()
 
 # In-memory SSE pub/sub. The sweep worker thread publishes per-run and
 # batch-done events; the /api/sweeps/events endpoint serves them as
@@ -390,6 +393,8 @@ def _run_sweep_background(combinations: list[dict], sections_db: dict, mode: str
 
     with _sweep_lock:
         _sweep_state["active"] = True
+        _sweep_state["batch_id"] = batch_id
+        _sweep_state["stopping"] = False
         _sweep_state["total"] = total
         _sweep_state["completed"] = 0
         _sweep_state["errors"] = 0
@@ -400,6 +405,8 @@ def _run_sweep_background(combinations: list[dict], sections_db: dict, mode: str
     db = _get_db()
     try:
         for params in combinations:
+            if _sweep_stop_event.is_set():
+                break
             try:
                 outputs = _run_single_com(params, sections_db)
                 run_id = db.insert_run(params, outputs=outputs)
@@ -431,11 +438,21 @@ def _run_sweep_background(combinations: list[dict], sections_db: dict, mode: str
                 "errors": error_count,
             })
 
+            if _sweep_stop_event.is_set():
+                break
             time.sleep(COM_RUN_DELAY)
     finally:
+        was_stopped = _sweep_stop_event.is_set()
+        if batch_id:
+            try:
+                db.update_batch_status(batch_id, "stopped" if was_stopped else "complete")
+            except Exception:
+                pass
         db.close()
         with _sweep_lock:
             _sweep_state["active"] = False
+            _sweep_state["stopping"] = False
+            _sweep_state["batch_id"] = None
             final_completed = _sweep_state["completed"]
             final_errors = _sweep_state["errors"]
         sweep_broker.publish({
@@ -444,6 +461,7 @@ def _run_sweep_background(combinations: list[dict], sections_db: dict, mode: str
             "total": total,
             "completed": final_completed,
             "errors": final_errors,
+            "stopped": was_stopped,
         })
 
 
@@ -869,6 +887,7 @@ def api_submit_sweep(request_body: dict):
         resolve_slab_weight(p)
 
     # Start background thread
+    _sweep_stop_event.clear()
     t = threading.Thread(
         target=_run_sweep_background,
         args=(combinations, all_sections, mode),
@@ -893,6 +912,8 @@ def api_sweep_status():
         eta = round(avg_per_run * remaining, 1)
     return {
         "active": state["active"],
+        "batch_id": state["batch_id"],
+        "stopping": state["stopping"],
         "total": state["total"],
         "completed": state["completed"],
         "errors": state["errors"],
@@ -901,6 +922,38 @@ def api_sweep_status():
         "eta_s": eta,
         "mode": state["mode"],
     }
+
+
+@app.post("/api/batches/{batch_id}/stop")
+def api_stop_batch(batch_id: str):
+    """Request a clean stop of an active batch after its current run finishes,
+    or mark an orphaned 'running' batch as 'stopped'."""
+    db = _get_db()
+    try:
+        row = next((r for r in db.get_batches() if r["batch_id"] == batch_id), None)
+        if row is None:
+            return JSONResponse({"error": "Not found"}, status_code=404)
+
+        with _sweep_lock:
+            is_active_batch = (
+                _sweep_state["active"] and _sweep_state["batch_id"] == batch_id
+            )
+            if is_active_batch:
+                _sweep_stop_event.set()
+                _sweep_state["stopping"] = True
+
+        if is_active_batch:
+            db.update_batch_status(batch_id, "stopping")
+            return {"stopping": True, "status": "stopping"}
+
+        current_status = row.get("status")
+        if current_status in (None, "running", "stopping"):
+            db.update_batch_status(batch_id, "stopped")
+            return {"stopping": False, "status": "stopped"}
+
+        return {"stopping": False, "status": current_status}
+    finally:
+        db.close()
 
 
 @app.get("/api/replay/host-check")
@@ -1024,6 +1077,7 @@ def _batch_response(db, row: dict) -> dict:
         "pass_count": row["pass_count"],
         "fail_count": max(successful - row["pass_count"], 0),
         "error_count": row["error_count"],
+        "status": row.get("status"),
         "varying_params": derived["varying"],
         "fixed_params": derived["fixed"],
     }

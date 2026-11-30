@@ -239,4 +239,52 @@ describe("RunsDashboardPage", () => {
       expect(screen.getByRole("link", { name: "#2" })).toBeInTheDocument();
     });
   });
+
+  it("renders Edit & rerun link on batch rows and Stop button only for in-flight batches", async () => {
+    installFetchMock({
+      batches: {
+        total: 2,
+        batches: [
+          {
+            batch_id: "b_run",
+            created_at: "2026-04-02T12:00:00+00:00",
+            mode: "sweep",
+            sampling: "paired",
+            status: "running",
+            total_expected: 10,
+            run_count: 3,
+            pass_count: 1,
+            fail_count: 0,
+            error_count: 2,
+            varying_params: { span1: [8, 9] },
+            fixed_params: {},
+          },
+          {
+            batch_id: "b_stop",
+            created_at: "2026-04-01T12:00:00+00:00",
+            mode: "sweep",
+            sampling: "paired",
+            status: "stopped",
+            total_expected: 10,
+            run_count: 4,
+            pass_count: 2,
+            fail_count: 0,
+            error_count: 2,
+            varying_params: { span1: [8, 9] },
+            fixed_params: {},
+          },
+        ],
+      },
+    });
+    renderPage();
+
+    const editLinks = await screen.findAllByRole("link", { name: /edit & rerun/i });
+    expect(editLinks[0]).toHaveAttribute("href", "/?from_batch=b_run");
+    expect(editLinks[1]).toHaveAttribute("href", "/?from_batch=b_stop");
+
+    // Only the running batch gets a Stop button; the stopped one shows Stopped.
+    const stopButtons = screen.getAllByRole("button", { name: /^stop$/i });
+    expect(stopButtons).toHaveLength(1);
+    expect(screen.getByText(/stopped/i)).toBeInTheDocument();
+  });
 });
