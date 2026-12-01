@@ -67,6 +67,7 @@ function renderPage(initialPath = "/") {
       <MemoryRouter initialEntries={[initialPath]}>
         <Routes>
           <Route path="/" element={<ConfigPage />} />
+          <Route path="/batches/:batch_id" element={<div>batch page</div>} />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -468,5 +469,94 @@ describe("ConfigPage — naming and .frc provenance", () => {
     // The Fire Load (qf) varying parameter checkbox should be checked.
     const qfChip = screen.getByRole("checkbox", { name: /fire load/i });
     expect(qfChip).toBeChecked();
+  });
+
+  it("offers Stop & start sweep when a previous sweep is still running and submits once stopped", async () => {
+    const user = userEvent.setup();
+    let sweepActive = true;
+    let sweepStopping = false;
+
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes("/api/batches/b1/stop") && init?.method === "POST") {
+        sweepStopping = true;
+        // Simulate current run finishing right after stop is requested.
+        setTimeout(() => {
+          sweepActive = false;
+          sweepStopping = false;
+        }, 20);
+        return Promise.resolve(jsonResponse({ stopping: true, status: "stopping" }));
+      }
+      if (u.includes("/api/batches/b1")) {
+        return Promise.resolve(
+          jsonResponse({
+            batch_id: "b1",
+            created_at: "2026-04-01T12:00:00+00:00",
+            mode: "sweep",
+            sampling: "paired",
+            status: "running",
+            name: "Running Sweep",
+            total_expected: 10,
+            run_count: 2,
+            pass_count: 0,
+            fail_count: 0,
+            error_count: 2,
+            varying_params: { qf: [400, 500] },
+            fixed_params: { span1: 9 },
+          }),
+        );
+      }
+      if (u.includes("/api/sweeps/status")) {
+        return Promise.resolve(
+          jsonResponse({
+            active: sweepActive,
+            batch_id: sweepActive ? "b1" : null,
+            stopping: sweepStopping,
+            total: 10,
+            completed: 2,
+            errors: 2,
+          }),
+        );
+      }
+      if (u.endsWith("/api/sweeps") && init?.method === "POST") {
+        if (sweepActive) {
+          return Promise.resolve(
+            jsonResponse({ error: "A sweep is already running" }, 409),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({ batch_id: "b2", total: 2, message: "Sweep started" }),
+        );
+      }
+      if (u.includes("/api/healthz")) {
+        return Promise.resolve(
+          jsonResponse({ ok: true, macs_installed: true, com: true }),
+        );
+      }
+      if (u.includes("/api/custom-sections")) {
+        return Promise.resolve(jsonResponse([]));
+      }
+      if (u.includes("/api/ref-data")) {
+        return Promise.resolve(
+          jsonResponse({ sections: {}, decks: {}, meshes: {}, defaults: {} }),
+        );
+      }
+      return Promise.resolve(jsonResponse({ projects: [] }));
+    });
+
+    renderPage("/?from_batch=b1");
+    await screen.findByTestId("duplicate-run-banner");
+
+    await user.click(screen.getByRole("button", { name: /run sweep/i }));
+
+    // Should offer to stop the running batch and start this sweep.
+    const stopAndRun = await screen.findByRole("button", {
+      name: /stop running batch & start this sweep/i,
+    });
+    await user.click(stopAndRun);
+
+    await waitFor(() => {
+      expect(screen.getByText("batch page")).toBeInTheDocument();
+    });
   });
 });

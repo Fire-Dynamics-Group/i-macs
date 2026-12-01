@@ -163,12 +163,14 @@ function LiveProgressView({
           >
             {stopping ? "Stopping…" : "Stop batch"}
           </button>
-          <Link
-            to={`/?from_batch=${encodeURIComponent(batchId)}`}
-            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          <button
+            type="button"
+            onClick={() => handleStop(true)}
+            disabled={stopping || status === "closed"}
+            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Edit &amp; rerun
-          </Link>
+            Stop &amp; edit
+          </button>
         </div>
       </header>
 

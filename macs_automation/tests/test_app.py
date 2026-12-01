@@ -2297,3 +2297,26 @@ class TestBatchStop:
         assert batch["status"] == "complete"
         assert batch["run_count"] == 2
 
+    def test_run_single_com_skips_retries_when_stop_event_is_set(self, monkeypatch):
+        from macs_automation import app as app_mod
+        from macs_automation import engine as engine_mod
+
+        calls = 0
+
+        def failing_run(params, sections_db):
+            nonlocal calls
+            calls += 1
+            app_mod._sweep_stop_event.set()
+            raise RuntimeError("MACS+ COM failed")
+
+        monkeypatch.setattr(engine_mod, "run_one_com", failing_run)
+        monkeypatch.setattr(app_mod, "COM_RETRY_DELAY", 0.0)
+
+        try:
+            with pytest.raises(RuntimeError, match="MACS\\+ COM failed"):
+                app_mod._run_single_com({}, {})
+        finally:
+            app_mod._sweep_stop_event.clear()
+
+        assert calls == 1
+

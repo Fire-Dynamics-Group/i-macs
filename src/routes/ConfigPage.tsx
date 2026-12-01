@@ -1,16 +1,18 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useForm, Controller, type SubmitHandler } from "react-hook-form";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
   fetchHealth,
   fetchRefData,
   getBatch,
   getRun,
+  getSweepStatus,
   importFrc,
   listProjects,
   setInstallLocation,
+  stopBatch,
   submitRun,
   submitSweep,
   type BatchSummary,
@@ -178,6 +180,7 @@ export function flattenSections(refData: RefData): SearchableSelectOption[] {
 
 export default function ConfigPage() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const fromRunParam = searchParams.get("from_run");
   const fromBatchParam = searchParams.get("from_batch");
@@ -348,6 +351,16 @@ export default function ConfigPage() {
   const [mode, setMode] = useState<"single" | "sweep">("single");
   const [varying, setVarying] = useState<Record<string, ValueSource>>({});
   const [sweepError, setSweepError] = useState<string | null>(null);
+  const [pendingSweepBody, setPendingSweepBody] = useState<Record<string, unknown> | null>(null);
+  const [conflictBatchId, setConflictBatchId] = useState<string | null>(null);
+  const [waitingForStop, setWaitingForStop] = useState(false);
+
+  const sweepStatusQuery = useQuery({
+    queryKey: ["sweep-status"],
+    queryFn: getSweepStatus,
+    enabled: mode === "sweep",
+    refetchInterval: (q) => (q.state.data?.active ? 1000 : false),
+  });
 
   // Duplicate-run hydration: when ?from_run or ?from_batch is set and the
   // upstream data lands, fill the form and (for batches) switch to sweep
@@ -558,9 +571,69 @@ export default function ConfigPage() {
 
   const sweepSubmit = useMutation<SubmitSweepResponse, Error, Record<string, unknown>>({
     mutationFn: (body) => submitSweep(body),
-    onSuccess: (data) => navigate(`/batches/${data.batch_id}`),
-    onError: (err) => setSweepError(err.message),
+    onSuccess: (data) => {
+      setPendingSweepBody(null);
+      setConflictBatchId(null);
+      setWaitingForStop(false);
+      navigate(`/batches/${data.batch_id}`);
+    },
+    onError: async (err, variables) => {
+      const isConflict =
+        err.message.includes("409") || /already running/i.test(err.message);
+      if (isConflict) {
+        setPendingSweepBody(variables);
+        try {
+          const st = await getSweepStatus();
+          if (st.active && st.stopping) {
+            await waitAndSubmitSweep(variables);
+            return;
+          }
+          setConflictBatchId(st.batch_id ?? fromBatchId ?? null);
+        } catch {
+          setConflictBatchId(fromBatchId ?? null);
+        }
+        setSweepError("A previous sweep is still running.");
+        return;
+      }
+      setSweepError(err.message);
+    },
   });
+
+  async function waitAndSubmitSweep(body: Record<string, unknown>) {
+    setWaitingForStop(true);
+    setSweepError(null);
+    setConflictBatchId(null);
+    try {
+      for (let i = 0; i < 120; i++) {
+        const st = await getSweepStatus();
+        if (!st.active) {
+          sweepSubmit.mutate(body);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      setSweepError("Timed out waiting for the previous sweep to finish.");
+    } catch (e) {
+      setSweepError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setWaitingForStop(false);
+    }
+  }
+
+  async function handleStopAndRun() {
+    if (!pendingSweepBody) return;
+    setWaitingForStop(true);
+    setSweepError(null);
+    try {
+      if (conflictBatchId) {
+        await stopBatch(conflictBatchId);
+      }
+      await waitAndSubmitSweep(pendingSweepBody);
+    } catch (e) {
+      setWaitingForStop(false);
+      setSweepError(e instanceof Error ? e.message : String(e));
+    }
+  }
 
   const pairedErrors = useMemo(() => {
     if (mode !== "sweep") return {};
@@ -631,7 +704,12 @@ export default function ConfigPage() {
     }
 
     const body = toRequestBody(result) as unknown as Record<string, unknown>;
-    sweepSubmit.mutate(meta ? { ...body, meta } : body);
+    const payload = meta ? { ...body, meta } : body;
+    if (sweepStatusQuery.data?.active && sweepStatusQuery.data?.stopping) {
+      void waitAndSubmitSweep(payload);
+      return;
+    }
+    sweepSubmit.mutate(payload);
   };
 
   const method = watch("method");
@@ -1097,18 +1175,65 @@ export default function ConfigPage() {
           )}
         </Section>
 
+        {mode === "sweep" && sweepStatusQuery.data?.active && !sweepError && (
+          <div
+            data-testid="active-sweep-banner"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900"
+          >
+            {sweepStatusQuery.data.stopping ? (
+              <span>
+                Stopping previous batch after its current run (
+                {sweepStatusQuery.data.completed} / {sweepStatusQuery.data.total}
+                ) — clicking <strong>Run sweep</strong> will start automatically once it clears.
+              </span>
+            ) : (
+              <>
+                <span>
+                  Another sweep is currently running (
+                  {sweepStatusQuery.data.completed} / {sweepStatusQuery.data.total}
+                  ) — only one sweep can run at a time.
+                </span>
+                {sweepStatusQuery.data.batch_id && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await stopBatch(sweepStatusQuery.data!.batch_id!);
+                      await queryClient.invalidateQueries({ queryKey: ["sweep-status"] });
+                    }}
+                    className="rounded border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                  >
+                    Stop running batch
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
         <div className="flex items-center justify-between border-t border-slate-100 pt-4">
           {mode === "single" && submit.isError && (
             <span className="text-sm text-rose-700">{submit.error.message}</span>
           )}
           {mode === "sweep" && sweepError && (
-            <span className="text-sm text-rose-700">{sweepError}</span>
+            <div className="flex flex-wrap items-center gap-2 text-sm text-rose-700">
+              <span>{sweepError}</span>
+              {pendingSweepBody && !waitingForStop && (
+                <button
+                  type="button"
+                  onClick={handleStopAndRun}
+                  className="rounded border border-amber-300 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100"
+                >
+                  Stop running batch &amp; start this sweep
+                </button>
+              )}
+            </div>
           )}
           <button
             type="submit"
             disabled={
               submit.isPending ||
               sweepSubmit.isPending ||
+              waitingForStop ||
               (mode === "sweep" && pairedErrorCount > 0)
             }
             title={
@@ -1122,9 +1247,11 @@ export default function ConfigPage() {
               ? submit.isPending
                 ? "Running…"
                 : "Submit calculation"
-              : sweepSubmit.isPending
-                ? "Submitting sweep…"
-                : "Run sweep"}
+              : waitingForStop
+                ? "Waiting for previous sweep to stop…"
+                : sweepSubmit.isPending
+                  ? "Submitting sweep…"
+                  : "Run sweep"}
           </button>
         </div>
       </form>

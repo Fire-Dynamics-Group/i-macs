@@ -131,11 +131,14 @@ test.describe("Batch stop & edit-rerun (end-to-end states)", () => {
     await page.goto("/batches/B_FAIL");
     await expect(page.getByRole("heading", { name: "Failing Span Sweep" })).toBeVisible();
     await expect(page.getByRole("button", { name: /stop batch/i })).toBeVisible();
-    await expect(page.getByRole("link", { name: /edit & rerun/i })).toHaveAttribute(
-      "href",
-      "/?from_batch=B_FAIL",
-    );
+    await expect(page.getByRole("button", { name: /^stop & edit$/i })).toBeVisible();
     await expect(page.getByText(/2 runs failed/i)).toBeVisible();
+    if (process.env.EVIDENCE_DIR) {
+      await page.screenshot({
+        path: `${process.env.EVIDENCE_DIR}/e2e-1-live-failing-batch.png`,
+        fullPage: true,
+      });
+    }
 
     // 2. Click Stop batch -> Stopping...
     await page.getByRole("button", { name: /stop batch/i }).click();
@@ -145,6 +148,12 @@ test.describe("Batch stop & edit-rerun (end-to-end states)", () => {
     batchStatus = "stopped";
     await page.reload();
     await expect(page.getByText(/stopped early \(2 of 10 runs kept\)/i)).toBeVisible();
+    if (process.env.EVIDENCE_DIR) {
+      await page.screenshot({
+        path: `${process.env.EVIDENCE_DIR}/e2e-2-stopped-early-view.png`,
+        fullPage: true,
+      });
+    }
 
     // 4. Click Rerun batch -> /?from_batch=B_FAIL with full setup hydrated
     await page.getByRole("link", { name: /rerun batch/i }).click();
@@ -160,6 +169,12 @@ test.describe("Batch stop & edit-rerun (end-to-end states)", () => {
     await spanInput.fill("9.5");
     await expect(banner).toContainText(/1 field modified/i);
     await expect(page.getByTestId("modified-badge-span1")).toBeVisible();
+    if (process.env.EVIDENCE_DIR) {
+      await page.screenshot({
+        path: `${process.env.EVIDENCE_DIR}/e2e-3-config-modified-badge.png`,
+        fullPage: false,
+      });
+    }
 
     await page.getByRole("button", { name: /reset all changes/i }).click();
     await expect(spanInput).toHaveValue("11");
@@ -230,9 +245,127 @@ test.describe("Batch stop & edit-rerun (end-to-end states)", () => {
     await expect(stopButtons).toHaveCount(1);
     await expect(page.getByText("Stopped", { exact: true })).toBeVisible();
 
+    await expect(page.getByRole("button", { name: /stop & edit/i })).toHaveCount(1);
     const editLinks = page.getByRole("link", { name: /edit & rerun/i });
-    await expect(editLinks).toHaveCount(2);
-    await expect(editLinks.nth(0)).toHaveAttribute("href", "/?from_batch=B_RUN");
-    await expect(editLinks.nth(1)).toHaveAttribute("href", "/?from_batch=B_STOP");
+    await expect(editLinks).toHaveCount(1);
+    await expect(editLinks.nth(0)).toHaveAttribute("href", "/?from_batch=B_STOP");
+  });
+
+  test("Stop & edit stops running batch as you leave and auto-waits on ConfigPage before launching", async ({
+    page,
+  }) => {
+    let sweepActive = true;
+    let sweepStopping = false;
+
+    await installSidecarMock(page, {
+      sidecarPort: SIDECAR_PORT,
+      batchRuns: [],
+      sweepEvents: [],
+    });
+
+    await page.route(`http://127.0.0.1:${SIDECAR_PORT}/api/batches/B_RUN`, async (route) => {
+      if (route.request().method() === "GET") {
+        return route.fulfill({
+          status: 200,
+          json: {
+            batch_id: "B_RUN",
+            created_at: "2026-04-02T12:00:00+00:00",
+            mode: "sweep",
+            sampling: "paired",
+            status: sweepActive ? (sweepStopping ? "stopping" : "running") : "stopped",
+            name: "Active Sweep",
+            total_expected: 10000,
+            run_count: 199,
+            pass_count: 199,
+            fail_count: 0,
+            error_count: 0,
+            varying_params: { qf: [400, 500] },
+            fixed_params: { span1: 9 },
+          },
+        });
+      }
+      return route.fallback();
+    });
+
+    await page.route(`http://127.0.0.1:${SIDECAR_PORT}/api/sweeps/status`, async (route) => {
+      return route.fulfill({
+        status: 200,
+        json: {
+          active: sweepActive,
+          batch_id: sweepActive ? "B_RUN" : null,
+          stopping: sweepStopping,
+          total: 10000,
+          completed: 199,
+          errors: 0,
+        },
+      });
+    });
+
+    await page.route(`http://127.0.0.1:${SIDECAR_PORT}/api/batches/B_RUN/stop`, async (route) => {
+      if (route.request().method() === "POST") {
+        sweepStopping = true;
+        return route.fulfill({ status: 200, json: { stopping: true, status: "stopping" } });
+      }
+      return route.fallback();
+    });
+
+    await page.route(`http://127.0.0.1:${SIDECAR_PORT}/api/sweeps`, async (route) => {
+      if (route.request().method() === "POST") {
+        if (sweepActive) {
+          return route.fulfill({ status: 409, json: { error: "A sweep is already running" } });
+        }
+        return route.fulfill({
+          status: 200,
+          json: { batch_id: "B_NEW", total: 2, message: "Sweep started" },
+        });
+      }
+      return route.fallback();
+    });
+
+    await page.route(`http://127.0.0.1:${SIDECAR_PORT}/api/batches/B_NEW`, async (route) => {
+      return route.fulfill({
+        status: 200,
+        json: {
+          batch_id: "B_NEW",
+          created_at: "2026-04-02T12:01:00+00:00",
+          mode: "sweep",
+          sampling: "paired",
+          status: "running",
+          total_expected: 2,
+          run_count: 0,
+          pass_count: 0,
+          fail_count: 0,
+          error_count: 0,
+          varying_params: { qf: [400, 500] },
+          fixed_params: { span1: 10 },
+        },
+      });
+    });
+
+    // Click Stop & edit on the live 10,000-run batch.
+    await page.goto("/batches/B_RUN");
+    await page.getByRole("button", { name: /^stop & edit$/i }).click();
+    await expect(page).toHaveURL(/\/\?from_batch=B_RUN$/);
+
+    // Proactive banner shows that the previous batch is stopping after its current run.
+    const activeBanner = page.getByTestId("active-sweep-banner");
+    await expect(activeBanner).toContainText(/stopping previous batch after its current run/i);
+    if (process.env.EVIDENCE_DIR) {
+      await page.screenshot({
+        path: `${process.env.EVIDENCE_DIR}/e2e-4-proactive-stopping-banner.png`,
+        fullPage: true,
+      });
+    }
+
+    // Edit Span 1 and click Run sweep while B_RUN is still finishing its current run.
+    await page.getByRole("spinbutton", { name: /span 1/i }).fill("10");
+    setTimeout(() => {
+      sweepActive = false;
+      sweepStopping = false;
+    }, 200);
+    await page.getByRole("button", { name: "Run sweep" }).click();
+
+    // Automatically waits for active=false and lands on the new batch without any 409!
+    await expect(page).toHaveURL(/\/batches\/B_NEW$/);
   });
 });
