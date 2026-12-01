@@ -235,4 +235,117 @@ test.describe("Batch stop & edit-rerun (end-to-end states)", () => {
     await expect(editLinks.nth(0)).toHaveAttribute("href", "/?from_batch=B_RUN");
     await expect(editLinks.nth(1)).toHaveAttribute("href", "/?from_batch=B_STOP");
   });
+
+  test("recovering from 409 when clicking Edit & rerun while a batch is still running", async ({
+    page,
+  }) => {
+    let sweepActive = true;
+    let sweepStopping = false;
+
+    await installSidecarMock(page, {
+      sidecarPort: SIDECAR_PORT,
+      batchRuns: [],
+      sweepEvents: [],
+    });
+
+    await page.route(`http://127.0.0.1:${SIDECAR_PORT}/api/batches/B_RUN`, async (route) => {
+      if (route.request().method() === "GET") {
+        return route.fulfill({
+          status: 200,
+          json: {
+            batch_id: "B_RUN",
+            created_at: "2026-04-02T12:00:00+00:00",
+            mode: "sweep",
+            sampling: "paired",
+            status: sweepActive ? "running" : "stopped",
+            name: "Active Sweep",
+            total_expected: 10,
+            run_count: 2,
+            pass_count: 0,
+            fail_count: 0,
+            error_count: 2,
+            varying_params: { qf: [400, 500] },
+            fixed_params: { span1: 9 },
+          },
+        });
+      }
+      return route.fallback();
+    });
+
+    await page.route(`http://127.0.0.1:${SIDECAR_PORT}/api/sweeps/status`, async (route) => {
+      return route.fulfill({
+        status: 200,
+        json: {
+          active: sweepActive,
+          batch_id: sweepActive ? "B_RUN" : null,
+          stopping: sweepStopping,
+          total: 10,
+          completed: 2,
+          errors: 2,
+        },
+      });
+    });
+
+    await page.route(`http://127.0.0.1:${SIDECAR_PORT}/api/batches/B_RUN/stop`, async (route) => {
+      if (route.request().method() === "POST") {
+        sweepStopping = true;
+        setTimeout(() => {
+          sweepActive = false;
+          sweepStopping = false;
+        }, 50);
+        return route.fulfill({ status: 200, json: { stopping: true, status: "stopping" } });
+      }
+      return route.fallback();
+    });
+
+    await page.route(`http://127.0.0.1:${SIDECAR_PORT}/api/sweeps`, async (route) => {
+      if (route.request().method() === "POST") {
+        if (sweepActive) {
+          return route.fulfill({ status: 409, json: { error: "A sweep is already running" } });
+        }
+        return route.fulfill({
+          status: 200,
+          json: { batch_id: "B_NEW", total: 2, message: "Sweep started" },
+        });
+      }
+      return route.fallback();
+    });
+
+    await page.route(`http://127.0.0.1:${SIDECAR_PORT}/api/batches/B_NEW`, async (route) => {
+      return route.fulfill({
+        status: 200,
+        json: {
+          batch_id: "B_NEW",
+          created_at: "2026-04-02T12:01:00+00:00",
+          mode: "sweep",
+          sampling: "paired",
+          status: "running",
+          total_expected: 2,
+          run_count: 0,
+          pass_count: 0,
+          fail_count: 0,
+          error_count: 0,
+          varying_params: { qf: [400, 500] },
+          fixed_params: { span1: 10 },
+        },
+      });
+    });
+
+    // Click Edit & rerun directly on the live batch without stopping first.
+    await page.goto("/batches/B_RUN");
+    await page.getByRole("link", { name: /edit & rerun/i }).click();
+    await expect(page).toHaveURL(/\/\?from_batch=B_RUN$/);
+
+    await page.getByRole("spinbutton", { name: /span 1/i }).fill("10");
+    await page.getByRole("button", { name: "Run sweep" }).click();
+
+    // 409 surfaces Stop running batch & start this sweep.
+    const stopAndRun = page.getByRole("button", {
+      name: /stop running batch & start this sweep/i,
+    });
+    await expect(stopAndRun).toBeVisible();
+    await stopAndRun.click();
+
+    await expect(page).toHaveURL(/\/batches\/B_NEW$/);
+  });
 });

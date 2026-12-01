@@ -351,6 +351,17 @@ export function listRuns(opts: { batchId?: string } = {}): Promise<RunsListRespo
 export const getBatch = (batchId: string) =>
   getJson<BatchSummary>(`/api/batches/${encodeURIComponent(batchId)}`);
 
+export interface SweepStatus {
+  active: boolean;
+  batch_id: string | null;
+  stopping: boolean;
+  total: number;
+  completed: number;
+  errors: number;
+}
+
+export const getSweepStatus = () => getJson<SweepStatus>("/api/sweeps/status");
+
 export const stopBatch = (batchId: string) =>
   postJson<{ stopping: boolean; status: string }>(
     `/api/batches/${encodeURIComponent(batchId)}/stop`,
