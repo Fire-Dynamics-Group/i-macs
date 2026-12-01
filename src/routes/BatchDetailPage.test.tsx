@@ -490,15 +490,38 @@ describe("BatchProgressPage — results download", () => {
 });
 
 describe("BatchProgressPage — stop & edit-rerun", () => {
-  it("renders Stop batch and Edit & rerun on the live-progress view", async () => {
+  it("renders Stop batch and Stop & edit on the live-progress view", async () => {
     mockResponses({ batch: IN_FLIGHT_BATCH });
     renderPage();
 
     expect(
       await screen.findByRole("button", { name: /stop batch/i }),
     ).toBeInTheDocument();
-    const editLink = screen.getByRole("link", { name: /edit & rerun/i });
-    expect(editLink).toHaveAttribute("href", "/?from_batch=BATCH123");
+    expect(
+      screen.getByRole("button", { name: /stop & edit/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("posts to /api/batches/:id/stop when Stop & edit is clicked", async () => {
+    mockResponses({ batch: IN_FLIGHT_BATCH });
+    const baseImpl = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/batches/BATCH123/stop") && init?.method === "POST") {
+        return Promise.resolve(jsonResponse({ stopping: true, status: "stopping" }));
+      }
+      return baseImpl(url, init);
+    });
+
+    renderPage();
+    const stopEditBtn = await screen.findByRole("button", { name: /stop & edit/i });
+    fireEvent.click(stopEditBtn);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining("/api/batches/BATCH123/stop"),
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
   });
 
   it("posts to /api/batches/:id/stop and shows stopping state", async () => {

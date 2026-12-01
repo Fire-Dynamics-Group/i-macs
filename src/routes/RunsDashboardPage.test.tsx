@@ -278,9 +278,13 @@ describe("RunsDashboardPage", () => {
     });
     renderPage();
 
-    const editLinks = await screen.findAllByRole("link", { name: /edit & rerun/i });
-    expect(editLinks[0]).toHaveAttribute("href", "/?from_batch=b_run");
-    expect(editLinks[1]).toHaveAttribute("href", "/?from_batch=b_stop");
+    // Running batch has Stop & edit button; stopped batch has Edit & rerun link.
+    expect(
+      await screen.findByRole("button", { name: /stop & edit/i }),
+    ).toBeInTheDocument();
+    const editLinks = screen.getAllByRole("link", { name: /edit & rerun/i });
+    expect(editLinks).toHaveLength(1);
+    expect(editLinks[0]).toHaveAttribute("href", "/?from_batch=b_stop");
 
     // Only the running batch gets a Stop button; the stopped one shows Stopped.
     const stopButtons = screen.getAllByRole("button", { name: /^stop$/i });

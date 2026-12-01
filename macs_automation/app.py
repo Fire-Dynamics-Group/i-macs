@@ -359,6 +359,8 @@ def _run_single_com(params: dict, sections_db: dict) -> dict:
     """Run a single MACS+ COM call with retries on COM errors.
 
     Uses engine.run_one_com(), which spawns an isolated com_runner subprocess.
+    Skips remaining retries if _sweep_stop_event is set so stopping a failing
+    batch does not wait through extra retry backoffs.
     """
     from macs_automation.engine import run_one_com
     from pywintypes import com_error
@@ -369,11 +371,15 @@ def _run_single_com(params: dict, sections_db: dict) -> dict:
             return run_one_com(params, sections_db)
         except com_error as e:
             last_error = e
+            if _sweep_stop_event.is_set():
+                break
             if attempt < COM_MAX_RETRIES:
                 time.sleep(COM_RETRY_DELAY * attempt)
         except RuntimeError as e:
             # Bridge or COM failure; retry once in case transient
             last_error = e
+            if _sweep_stop_event.is_set():
+                break
             if attempt < COM_MAX_RETRIES:
                 time.sleep(COM_RETRY_DELAY * attempt)
         except Exception:
@@ -443,6 +449,7 @@ def _run_sweep_background(combinations: list[dict], sections_db: dict, mode: str
             time.sleep(COM_RUN_DELAY)
     finally:
         was_stopped = _sweep_stop_event.is_set()
+        _sweep_stop_event.clear()
         if batch_id:
             try:
                 db.update_batch_status(batch_id, "stopped" if was_stopped else "complete")

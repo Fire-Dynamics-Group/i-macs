@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import type { BatchSummary, Run } from "../api/client";
@@ -280,6 +280,7 @@ function BatchesSection({
   batches: BatchSummary[];
   isError: boolean;
 }) {
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [stoppingId, setStoppingId] = useState<string | null>(null);
   // Project filter. Batches predating the naming feature have no project, so
@@ -431,14 +432,32 @@ function BatchesSection({
                         {stoppingId === b.batch_id || b.status === "stopping" ? "Stopping…" : "Stop"}
                       </button>
                     )}
-                    {(b.sampling === "paired" || b.sampling === "lhs") && (
-                      <Link
-                        to={`/?from_batch=${encodeURIComponent(b.batch_id)}`}
-                        className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                      >
-                        Edit &amp; rerun
-                      </Link>
-                    )}
+                    {(b.sampling === "paired" || b.sampling === "lhs") &&
+                      (inflightBatch(b) ? (
+                        <button
+                          type="button"
+                          disabled={stoppingId === b.batch_id}
+                          onClick={async () => {
+                            setStoppingId(b.batch_id);
+                            try {
+                              await stopBatch(b.batch_id);
+                            } finally {
+                              setStoppingId(null);
+                              navigate(`/?from_batch=${encodeURIComponent(b.batch_id)}`);
+                            }
+                          }}
+                          className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                        >
+                          Stop &amp; edit
+                        </button>
+                      ) : (
+                        <Link
+                          to={`/?from_batch=${encodeURIComponent(b.batch_id)}`}
+                          className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                          Edit &amp; rerun
+                        </Link>
+                      ))}
                   </div>
                 </td>
               </tr>

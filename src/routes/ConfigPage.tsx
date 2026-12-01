@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useForm, Controller, type SubmitHandler } from "react-hook-form";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import {
   fetchHealth,
@@ -180,6 +180,7 @@ export function flattenSections(refData: RefData): SearchableSelectOption[] {
 
 export default function ConfigPage() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const fromRunParam = searchParams.get("from_run");
   const fromBatchParam = searchParams.get("from_batch");
@@ -353,6 +354,13 @@ export default function ConfigPage() {
   const [pendingSweepBody, setPendingSweepBody] = useState<Record<string, unknown> | null>(null);
   const [conflictBatchId, setConflictBatchId] = useState<string | null>(null);
   const [waitingForStop, setWaitingForStop] = useState(false);
+
+  const sweepStatusQuery = useQuery({
+    queryKey: ["sweep-status"],
+    queryFn: getSweepStatus,
+    enabled: mode === "sweep",
+    refetchInterval: (q) => (q.state.data?.active ? 1000 : false),
+  });
 
   // Duplicate-run hydration: when ?from_run or ?from_batch is set and the
   // upstream data lands, fill the form and (for batches) switch to sweep
@@ -696,7 +704,12 @@ export default function ConfigPage() {
     }
 
     const body = toRequestBody(result) as unknown as Record<string, unknown>;
-    sweepSubmit.mutate(meta ? { ...body, meta } : body);
+    const payload = meta ? { ...body, meta } : body;
+    if (sweepStatusQuery.data?.active && sweepStatusQuery.data?.stopping) {
+      void waitAndSubmitSweep(payload);
+      return;
+    }
+    sweepSubmit.mutate(payload);
   };
 
   const method = watch("method");
@@ -1161,6 +1174,41 @@ export default function ConfigPage() {
             </Grid>
           )}
         </Section>
+
+        {mode === "sweep" && sweepStatusQuery.data?.active && !sweepError && (
+          <div
+            data-testid="active-sweep-banner"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900"
+          >
+            {sweepStatusQuery.data.stopping ? (
+              <span>
+                Stopping previous batch after its current run (
+                {sweepStatusQuery.data.completed} / {sweepStatusQuery.data.total}
+                ) — clicking <strong>Run sweep</strong> will start automatically once it clears.
+              </span>
+            ) : (
+              <>
+                <span>
+                  Another sweep is currently running (
+                  {sweepStatusQuery.data.completed} / {sweepStatusQuery.data.total}
+                  ) — only one sweep can run at a time.
+                </span>
+                {sweepStatusQuery.data.batch_id && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await stopBatch(sweepStatusQuery.data!.batch_id!);
+                      await queryClient.invalidateQueries({ queryKey: ["sweep-status"] });
+                    }}
+                    className="rounded border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                  >
+                    Stop running batch
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
 
         <div className="flex items-center justify-between border-t border-slate-100 pt-4">
           {mode === "single" && submit.isError && (
