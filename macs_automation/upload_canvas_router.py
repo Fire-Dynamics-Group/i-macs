@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import urllib.parse
-from typing import Optional
+from typing import Any, Literal, Optional
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 
@@ -160,7 +160,12 @@ def _get_latest_run_for_job(db: ResultsDB, job_id: str) -> dict:
     raise HTTPException(status_code=404, detail=f"No runs found for job {job_id}")
 
 
-def _resolve_job_payload(db: ResultsDB, job_id: str, imacs_job_id: str) -> dict:
+def _resolve_job_payload(
+    db: ResultsDB,
+    job_id: str,
+    imacs_job_id: str,
+    sample_run_specs: Optional[list[dict[str, Any]]] = None,
+) -> dict:
     """Build a validated MACS run payload that inherits project name and batch metadata."""
     run_row = _get_latest_run_for_job(db, job_id)
     batch = None
@@ -177,17 +182,39 @@ def _resolve_job_payload(db: ResultsDB, job_id: str, imacs_job_id: str) -> dict:
     if project_name:
         payload["project_name"] = project_name
 
-    batch_payload = build_macs_batch_payload(db, job_id)
+    batch_payload = build_macs_batch_payload(db, job_id, sample_run_specs=sample_run_specs)
     if not batch_payload and run_row.get("batch_id"):
-        batch_payload = build_macs_batch_payload(db, str(run_row["batch_id"]))
+        batch_payload = build_macs_batch_payload(
+            db, str(run_row["batch_id"]), sample_run_specs=sample_run_specs
+        )
     if batch_payload:
         payload["macs_batch"] = batch_payload
 
     return payload
 
 
+class SampleRunSpec(BaseModel):
+    mode: Literal["closest_to_1", "random", "run_number"] = "closest_to_1"
+    run_number: Optional[int] = None
+
+
+class HandoffBody(BaseModel):
+    sample_runs: Optional[list[SampleRunSpec]] = None
+
+
 class LinkProjectBody(BaseModel):
     project_id: str
+    sample_runs: Optional[list[SampleRunSpec]] = None
+
+
+class PushBody(BaseModel):
+    sample_runs: Optional[list[SampleRunSpec]] = None
+
+
+def _dump_sample_specs(specs: Optional[list[SampleRunSpec]]) -> Optional[list[dict[str, Any]]]:
+    if specs is None:
+        return None
+    return [s.model_dump() for s in specs]
 
 
 class ConfigBody(BaseModel):
@@ -284,6 +311,7 @@ def get_job_summary(
 @router.post("/jobs/{job_id}/upload-canvas-handoff")
 def create_job_handoff(
     job_id: str,
+    body: Optional[HandoffBody] = None,
     db: ResultsDB = Depends(_get_db),
     client: UploadCanvasClient = Depends(_get_client),
 ):
@@ -291,7 +319,8 @@ def create_job_handoff(
         _require_upload_canvas_auth(client)
         local_id = resolve_local_job_id(db, job_id)
         imacs_job_id = get_or_create_imacs_job_id(db, local_id)
-        payload = _resolve_job_payload(db, local_id, imacs_job_id)
+        specs = _dump_sample_specs(body.sample_runs) if body else None
+        payload = _resolve_job_payload(db, local_id, imacs_job_id, sample_run_specs=specs)
         handoff = client.create_handoff(payload)
         return {**handoff, "sample_runs": _sample_run_summaries(payload)}
     except UploadCanvasError as e:
@@ -342,7 +371,8 @@ def link_project(
         _require_upload_canvas_auth(client)
         local_id = resolve_local_job_id(db, job_id)
         imacs_job_id = get_or_create_imacs_job_id(db, local_id)
-        payload = _resolve_job_payload(db, local_id, imacs_job_id)
+        specs = _dump_sample_specs(body.sample_runs)
+        payload = _resolve_job_payload(db, local_id, imacs_job_id, sample_run_specs=specs)
 
         # 1. Link job
         client.link_project(imacs_job_id, body.project_id)
@@ -383,6 +413,7 @@ def unlink_project(
 @router.post("/jobs/{job_id}/upload-canvas-push")
 def push_run(
     job_id: str,
+    body: Optional[PushBody] = None,
     db: ResultsDB = Depends(_get_db),
     client: UploadCanvasClient = Depends(_get_client),
 ):
@@ -395,7 +426,8 @@ def push_run(
             raise HTTPException(status_code=400, detail="Job is not linked to any project")
 
         project_id = summary["project_id"]
-        payload = _resolve_job_payload(db, local_id, imacs_job_id)
+        specs = _dump_sample_specs(body.sample_runs) if body else None
+        payload = _resolve_job_payload(db, local_id, imacs_job_id, sample_run_specs=specs)
         client.push_run(project_id, payload)
 
         url = f"{client.upload_canvas_url}/structural-fire?project={project_id}"

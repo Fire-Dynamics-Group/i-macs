@@ -273,7 +273,11 @@ def build_macs_run_payload(
     }
 
 
-def build_macs_batch_payload(db: ResultsDB, batch_id: str) -> Optional[dict[str, Any]]:
+def build_macs_batch_payload(
+    db: ResultsDB,
+    batch_id: str,
+    sample_run_specs: Optional[list[dict[str, Any]]] = None,
+) -> Optional[dict[str, Any]]:
     """Build a validated macs_batch payload containing summary, setup, shear check, and 4 charts."""
     batches = db.get_batches()
     batch = next((b for b in batches if str(b.get("batch_id")) == str(batch_id)), None)
@@ -381,7 +385,13 @@ def build_macs_batch_payload(db: ResultsDB, batch_id: str) -> Optional[dict[str,
             except UploadCanvasError:
                 section_factor = None
 
-    sample_runs = _pick_sample_runs(db, runs, count=2, seed_key=str(batch_id))
+    sample_runs = _pick_sample_runs(
+        db,
+        runs,
+        count=2,
+        seed_key=str(batch_id),
+        specs=sample_run_specs,
+    )
 
     return {
         "batch_id": str(batch_id),
@@ -403,22 +413,106 @@ def build_macs_batch_payload(db: ResultsDB, batch_id: str) -> Optional[dict[str,
     }
 
 
+DEFAULT_SAMPLE_RUN_SPECS: tuple[dict[str, Any], ...] = (
+    {"mode": "closest_to_1"},
+    {"mode": "random"},
+)
+_VALID_SAMPLE_MODES = {"closest_to_1", "random", "run_number"}
+
+
+def _uf_value(run_row: dict[str, Any]) -> Optional[float]:
+    val = run_row.get("uf_max")
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    return float(val)
+
+
 def _pick_sample_runs(
     db: ResultsDB,
     runs: list[dict[str, Any]],
     count: int = 2,
     seed_key: Optional[str] = None,
+    specs: Optional[list[dict[str, Any]]] = None,
 ) -> list[dict[str, Any]]:
-    """Deterministically pick up to `count` valid runs from a batch for Appendix A.1 / A.2."""
+    """Pick up to `count` runs from a batch for Appendix A.1 / A.2.
+
+    Each slot supports mode 'closest_to_1' (highest uf_max < 1.0, falling back
+    to closest uf_max if none are < 1.0), 'random', or 'run_number' (1-based).
+    Defaults to [closest_to_1, random].
+    """
     total = len(runs)
     if total == 0:
         return []
+
+    if specs is None:
+        resolved_specs = [dict(s) for s in DEFAULT_SAMPLE_RUN_SPECS[:count]]
+    else:
+        resolved_specs = [dict(s) for s in specs]
+        for spec in resolved_specs:
+            mode = spec.get("mode")
+            if mode not in _VALID_SAMPLE_MODES:
+                raise UploadCanvasError(
+                    f"Invalid sample run selection mode {mode!r}.",
+                    status_code=422,
+                )
+
     indexed = list(enumerate(runs))
     valid = [(i, r) for i, r in indexed if not r.get("error")]
-    pool = valid if len(valid) >= count else indexed
+    preferred_pool = valid if valid else indexed
+
+    chosen_by_slot: dict[int, tuple[int, dict[str, Any]]] = {}
+    used_indices: set[int] = set()
+
+    # 1. Explicit run_number selections first so other modes avoid colliding with them.
+    for slot_idx, spec in enumerate(resolved_specs):
+        if spec.get("mode") != "run_number":
+            continue
+        rn = spec.get("run_number")
+        if isinstance(rn, bool) or not isinstance(rn, int) or rn < 1 or rn > total:
+            raise UploadCanvasError(
+                f"Run number must be between 1 and {total}.",
+                status_code=422,
+            )
+        idx = rn - 1
+        chosen_by_slot[slot_idx] = (idx, runs[idx])
+        used_indices.add(idx)
+
+    # 2. closest_to_1 slots in order (slot 1 gets closest < 1.0, slot 2 gets 2nd closest < 1.0).
+    for slot_idx, spec in enumerate(resolved_specs):
+        if spec.get("mode") != "closest_to_1":
+            continue
+        avail = [(i, r) for i, r in preferred_pool if i not in used_indices]
+        if not avail:
+            avail = [(i, r) for i, r in indexed if i not in used_indices]
+        if not avail:
+            continue
+        below_one = [(i, r, uf) for i, r in avail if (uf := _uf_value(r)) is not None and uf < 1.0]
+        if below_one:
+            best_i, best_r, _ = max(below_one, key=lambda item: (item[2], -item[0]))
+        else:
+            with_uf = [(i, r, uf) for i, r in avail if (uf := _uf_value(r)) is not None]
+            if with_uf:
+                best_i, best_r, _ = min(with_uf, key=lambda item: (abs(item[2] - 1.0), item[0]))
+            else:
+                best_i, best_r = avail[0]
+        chosen_by_slot[slot_idx] = (best_i, best_r)
+        used_indices.add(best_i)
+
+    # 3. random slots from remaining runs.
     rng = random.Random(seed_key) if seed_key is not None else random
-    chosen = rng.sample(pool, min(count, len(pool)))
-    chosen.sort(key=lambda pair: pair[0])
+    for slot_idx, spec in enumerate(resolved_specs):
+        if spec.get("mode") != "random":
+            continue
+        avail = [(i, r) for i, r in preferred_pool if i not in used_indices]
+        if not avail:
+            avail = [(i, r) for i, r in indexed if i not in used_indices]
+        if not avail:
+            continue
+        pick = rng.choice(avail)
+        chosen_by_slot[slot_idx] = pick
+        used_indices.add(pick[0])
+
+    chosen = [chosen_by_slot[k] for k in range(len(resolved_specs)) if k in chosen_by_slot]
 
     out: list[dict[str, Any]] = []
     for idx, r in chosen:
