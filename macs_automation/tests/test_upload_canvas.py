@@ -1029,3 +1029,183 @@ def test_put_config_ignores_a_pasted_app_key(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "settings-key-from-test" not in captured.out
     assert "settings-key-from-test" not in captured.err
+
+
+def _seed_five_runs_batch(db, batch_id: str = "sample-sel-batch"):
+    db.insert_batch(batch_id=batch_id, mode="mc", total_expected=5, name="Sample Sel Batch")
+    ufs = [0.45, 0.92, 1.05, 0.98, 0.70]
+    for idx, uf in enumerate(ufs):
+        db.insert_run(
+            params={
+                "_batch_id": batch_id,
+                "span1": 12.0, "span2": 9.0, "numbeam": 2,
+                "uSecSize": "UB 457x191x82", "fy5": 355, "ush_con": 80,
+                "qf": 400 + idx * 50, "window_percent": 40 + idx * 5,
+                "SideASecSize": "UB 457x191x82", "fy1": 355,
+            },
+            outputs={
+                "uf_max": uf,
+                "factored_hot": 4.5,
+                "side_a_critical_temp": 550.0,
+                "time_series": [
+                    {"time_step": 0, "time_min": 0, "lofl_temp": 20.0, "mesh_temp": 20.0,
+                     "slabtop_temp": 20.0, "slabbot_temp": 20.0, "beam_hot_capacity": 50.0,
+                     "deflection": 0.0, "slab_yield": 40.0, "enhancement": 1.0,
+                     "slab_cap": 30.0, "total_plate_capacity": 80.0, "utilization_factor": uf},
+                ],
+            },
+        )
+    return db.get_batch_runs(batch_id)
+
+
+def test_pick_sample_runs_defaults_closest_to_1_and_random(mem_db):
+    from macs_automation.upload_canvas import _pick_sample_runs
+
+    runs = _seed_five_runs_batch(mem_db)
+    picked = _pick_sample_runs(mem_db, runs, seed_key="sample-sel-batch")
+    assert len(picked) == 2
+    # Run 4 has uf_max=0.98, which is closest to 1.0 while still < 1.0.
+    assert picked[0]["run_number"] == 4
+    assert picked[0]["uf_max"] == 0.98
+    assert picked[1]["run_number"] != 4
+
+
+def test_pick_sample_runs_both_closest_to_1(mem_db):
+    from macs_automation.upload_canvas import _pick_sample_runs
+
+    runs = _seed_five_runs_batch(mem_db)
+    picked = _pick_sample_runs(
+        mem_db,
+        runs,
+        seed_key="sample-sel-batch",
+        specs=[{"mode": "closest_to_1"}, {"mode": "closest_to_1"}],
+    )
+    assert [sr["run_number"] for sr in picked] == [4, 2]
+    assert [sr["uf_max"] for sr in picked] == [0.98, 0.92]
+
+
+def test_pick_sample_runs_specific_run_numbers_preserve_order(mem_db):
+    from macs_automation.upload_canvas import _pick_sample_runs
+
+    runs = _seed_five_runs_batch(mem_db)
+    picked = _pick_sample_runs(
+        mem_db,
+        runs,
+        seed_key="sample-sel-batch",
+        specs=[
+            {"mode": "run_number", "run_number": 5},
+            {"mode": "run_number", "run_number": 1},
+        ],
+    )
+    assert [sr["run_number"] for sr in picked] == [5, 1]
+
+
+def test_pick_sample_runs_invalid_run_number_raises_422(mem_db):
+    from macs_automation.upload_canvas import _pick_sample_runs
+
+    runs = _seed_five_runs_batch(mem_db)
+    for bad_spec in (
+        [{"mode": "run_number", "run_number": 0}, {"mode": "random"}],
+        [{"mode": "closest_to_1"}, {"mode": "run_number", "run_number": 6}],
+        [{"mode": "run_number"}, {"mode": "random"}],
+    ):
+        with pytest.raises(UploadCanvasError) as exc_info:
+            _pick_sample_runs(mem_db, runs, specs=bad_spec)
+        assert exc_info.value.status_code == 422
+
+
+def test_pick_sample_runs_closest_to_1_fallback_when_none_below_1(mem_db):
+    from macs_automation.upload_canvas import _pick_sample_runs
+
+    batch_id = "all-fail-batch"
+    mem_db.insert_batch(batch_id=batch_id, mode="mc", total_expected=3, name="All Fail")
+    for uf in [1.25, 1.01, 1.50]:
+        mem_db.insert_run(
+            params={"_batch_id": batch_id, "uSecSize": "UB 457x191x82"},
+            outputs={"uf_max": uf, "side_a_critical_temp": 550.0},
+        )
+    runs = mem_db.get_batch_runs(batch_id)
+    picked = _pick_sample_runs(
+        mem_db,
+        runs,
+        specs=[{"mode": "closest_to_1"}, {"mode": "closest_to_1"}],
+    )
+    assert [sr["run_number"] for sr in picked] == [2, 1]
+
+
+def test_handoff_link_push_accept_sample_runs_spec(tmp_path, monkeypatch):
+    import json
+    _clear_upload_canvas_env(monkeypatch)
+    monkeypatch.setenv("IMACS_APP_KEY", "test-key")
+    monkeypatch.setenv("MACS_APP_VERSION", "1.0.0-test")
+    path = tmp_path / "sel.db"
+    db = ResultsDB(path)
+    _seed_five_runs_batch(db, batch_id="batch-sel")
+    db.close()
+
+    token = _use_db(path)
+    api = TestClient(app)
+    sent_payloads = []
+
+    class FakeResp:
+        def __init__(self, data, status=200):
+            self._data = data
+            self.status = status
+
+        def read(self):
+            return json.dumps(self._data).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        url = req.full_url
+        if req.data:
+            sent_payloads.append((url, json.loads(req.data.decode("utf-8"))))
+        if url.endswith("/imacs/handoffs"):
+            return FakeResp({"handoff_id": "h-sel"})
+        if "/summary" in url:
+            return FakeResp({"project_id": "p-sel", "project_name": "Proj Sel"})
+        if url.endswith("/link"):
+            return FakeResp({"status": "linked"})
+        if url.endswith("/macs-runs"):
+            return FakeResp({"status": "ok"})
+        return FakeResp({})
+
+    try:
+        with patch("macs_automation.report._render_house_charts"), patch(
+            "urllib.request.urlopen", side_effect=fake_urlopen
+        ):
+            res_h = api.post(
+                "/api/imacs/jobs/batch-sel/upload-canvas-handoff",
+                json={"sample_runs": [{"mode": "closest_to_1"}, {"mode": "run_number", "run_number": 1}]},
+            )
+            assert res_h.status_code == 200, res_h.text
+            assert [sr["run_number"] for sr in res_h.json()["sample_runs"]] == [4, 1]
+
+            res_l = api.post(
+                "/api/imacs/jobs/batch-sel/upload-canvas-link",
+                json={
+                    "project_id": "p-sel",
+                    "sample_runs": [{"mode": "run_number", "run_number": 3}, {"mode": "closest_to_1"}],
+                },
+            )
+            assert res_l.status_code == 200
+            assert [sr["run_number"] for sr in res_l.json()["sample_runs"]] == [3, 4]
+
+            res_p = api.post(
+                "/api/imacs/jobs/batch-sel/upload-canvas-push",
+                json={"sample_runs": [{"mode": "closest_to_1"}, {"mode": "closest_to_1"}]},
+            )
+            assert res_p.status_code == 200
+            assert [sr["run_number"] for sr in res_p.json()["sample_runs"]] == [4, 2]
+    finally:
+        app.dependency_overrides.pop(token, None)
+
+    macs_run_payloads = [body for url, body in sent_payloads if url.endswith("/macs-runs")]
+    assert len(macs_run_payloads) == 2
+    assert [sr["run_number"] for sr in macs_run_payloads[0]["macs_batch"]["sample_runs"]] == [3, 4]
+    assert [sr["run_number"] for sr in macs_run_payloads[1]["macs_batch"]["sample_runs"]] == [4, 2]

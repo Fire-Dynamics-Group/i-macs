@@ -736,12 +736,20 @@ export async function getUploadCanvasSummary(
   );
 }
 
+export type SampleRunSelectionMode = "closest_to_1" | "random" | "run_number";
+
+export interface SampleRunSpec {
+  mode: SampleRunSelectionMode;
+  run_number?: number;
+}
+
 export async function createUploadCanvasHandoff(
   jobId: string,
+  sampleRuns?: SampleRunSpec[],
 ): Promise<UploadCanvasHandoffResponse> {
   return postJson<UploadCanvasHandoffResponse>(
     `/api/imacs/jobs/${encodeURIComponent(jobId)}/upload-canvas-handoff`,
-    {},
+    sampleRuns ? { sample_runs: sampleRuns } : {},
   );
 }
 
@@ -765,10 +773,11 @@ export interface SampleRunSummary {
 export async function linkUploadCanvasProject(
   jobId: string,
   projectId: string,
+  sampleRuns?: SampleRunSpec[],
 ): Promise<{ status: string; project_id: string; url: string; sample_runs?: SampleRunSummary[] }> {
   return postJson(
     `/api/imacs/jobs/${encodeURIComponent(jobId)}/upload-canvas-link`,
-    { project_id: projectId },
+    sampleRuns ? { project_id: projectId, sample_runs: sampleRuns } : { project_id: projectId },
   );
 }
 
@@ -788,10 +797,11 @@ export async function unlinkUploadCanvasProject(
 
 export async function pushUploadCanvasRun(
   jobId: string,
+  sampleRuns?: SampleRunSpec[],
 ): Promise<{ status: string; project_id: string; url: string; sample_runs?: SampleRunSummary[] }> {
   return postJson(
     `/api/imacs/jobs/${encodeURIComponent(jobId)}/upload-canvas-push`,
-    {},
+    sampleRuns ? { sample_runs: sampleRuns } : {},
   );
 }
 

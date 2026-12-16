@@ -14,6 +14,8 @@ import {
   type UploadCanvasConfigUpdate,
   type UploadCanvasProject,
   type SampleRunSummary,
+  type SampleRunSelectionMode,
+  type SampleRunSpec,
 } from "../api/client";
 
 export const UPLOAD_CANVAS_PRODUCTION_BACKEND =
@@ -107,8 +109,37 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
   const [urlsFromConfig, setUrlsFromConfig] = useState(false);
   const [awaitingSignIn, setAwaitingSignIn] = useState(false);
   const [settingsNote, setSettingsNote] = useState<string | null>(null);
+  const [run1Slot, setRun1Slot] = useState<{ mode: SampleRunSelectionMode; runNumberText: string }>({
+    mode: "closest_to_1",
+    runNumberText: "",
+  });
+  const [run2Slot, setRun2Slot] = useState<{ mode: SampleRunSelectionMode; runNumberText: string }>({
+    mode: "random",
+    runNumberText: "",
+  });
   const wasSignedInOnStartRef = useRef(false);
   const sawSignInInProgressRef = useRef(false);
+
+  const buildSampleSpecs = (): SampleRunSpec[] | null => {
+    const slots = [
+      { label: "Example Run 1", slot: run1Slot },
+      { label: "Example Run 2", slot: run2Slot },
+    ];
+    const out: SampleRunSpec[] = [];
+    for (const { label, slot } of slots) {
+      if (slot.mode === "run_number") {
+        const parsed = Number.parseInt(slot.runNumberText.trim(), 10);
+        if (!Number.isFinite(parsed) || parsed < 1 || String(parsed) !== slot.runNumberText.trim()) {
+          setErrorMessage(`Please enter a valid run number (1 or greater) for ${label}.`);
+          return null;
+        }
+        out.push({ mode: "run_number", run_number: parsed });
+      } else {
+        out.push({ mode: slot.mode });
+      }
+    }
+    return out;
+  };
 
   const summaryQuery = useQuery({
     queryKey: ["upload-canvas-summary", jobId],
@@ -224,7 +255,7 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
   });
 
   const handoffMutation = useMutation({
-    mutationFn: () => createUploadCanvasHandoff(jobId),
+    mutationFn: (sampleRuns: SampleRunSpec[]) => createUploadCanvasHandoff(jobId, sampleRuns),
     onSuccess: async (data) => {
       setShowChooser(false);
       setErrorMessage(null);
@@ -246,7 +277,8 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
   });
 
   const linkMutation = useMutation({
-    mutationFn: (projectId: string) => linkUploadCanvasProject(jobId, projectId),
+    mutationFn: ({ projectId, sampleRuns }: { projectId: string; sampleRuns: SampleRunSpec[] }) =>
+      linkUploadCanvasProject(jobId, projectId, sampleRuns),
     onSuccess: async (data) => {
       setShowChooser(false);
       setErrorMessage(null);
@@ -266,7 +298,8 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
   const [syncedRuns, setSyncedRuns] = useState<SampleRunSummary[]>([]);
 
   const pushMutation = useMutation({
-    mutationFn: (_opts?: { openBrowser?: boolean }) => pushUploadCanvasRun(jobId),
+    mutationFn: (opts: { openBrowser?: boolean; sampleRuns: SampleRunSpec[] }) =>
+      pushUploadCanvasRun(jobId, opts.sampleRuns),
     onSuccess: async (data, opts) => {
       setErrorMessage(null);
       setSyncedRuns(Array.isArray(data?.sample_runs) ? data.sample_runs : []);
@@ -330,6 +363,58 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
       (outcome.overall_pass ? "Pass" : outcome.overall_pass === false ? "Fail" : null);
     if (status) return String(status);
     return "Completed";
+  };
+
+  const renderExampleRunSelectors = (idPrefix: string) => {
+    const rows = [
+      { id: `${idPrefix}-run1`, label: "Example Run 1", slot: run1Slot, setSlot: setRun1Slot },
+      { id: `${idPrefix}-run2`, label: "Example Run 2", slot: run2Slot, setSlot: setRun2Slot },
+    ];
+    return (
+      <div className="rounded border border-slate-200 bg-slate-50 p-2.5 space-y-2">
+        <p className="text-xs font-medium text-slate-700">Example runs to send</p>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {rows.map(({ id, label, slot, setSlot }) => (
+            <div key={id} className="space-y-1">
+              <label htmlFor={id} className="block text-[11px] font-medium text-slate-600">
+                {label}
+              </label>
+              <div className="flex items-center gap-1.5">
+                <select
+                  id={id}
+                  value={slot.mode}
+                  onChange={(e) =>
+                    setSlot((prev) => ({
+                      ...prev,
+                      mode: e.target.value as SampleRunSelectionMode,
+                    }))
+                  }
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800"
+                >
+                  <option value="closest_to_1">Closest to 1 (&lt; 1.0)</option>
+                  <option value="random">Random</option>
+                  <option value="run_number">Specific run number</option>
+                </select>
+                {slot.mode === "run_number" && (
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    aria-label={`${label} number`}
+                    placeholder="Run #"
+                    value={slot.runNumberText}
+                    onChange={(e) =>
+                      setSlot((prev) => ({ ...prev, runNumberText: e.target.value }))
+                    }
+                    className="w-20 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800"
+                  />
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -416,7 +501,7 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
           )}
           {!syncSuccess && syncedRuns.length > 0 && (
             <p className="text-slate-700">
-              Randomly chosen runs sent:{" "}
+              Example runs sent:{" "}
               {syncedRuns.map((sr, i) => (
                 <span key={`${sr.run_number}-${sr.run_id ?? i}`}>
                   {i > 0 && ", "}
@@ -525,10 +610,14 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
           </div>
 
           <div className="mt-3 space-y-2">
+            {renderExampleRunSelectors("linked")}
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => pushMutation.mutate({ openBrowser: false })}
+                onClick={() => {
+                  const specs = buildSampleSpecs();
+                  if (specs) pushMutation.mutate({ openBrowser: false, sampleRuns: specs });
+                }}
                 disabled={pushMutation.isPending}
                 className="inline-flex items-center gap-2 rounded bg-emerald-600 px-3.5 py-1.5 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
               >
@@ -539,7 +628,10 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
               </button>
               <button
                 type="button"
-                onClick={() => pushMutation.mutate({ openBrowser: true })}
+                onClick={() => {
+                  const specs = buildSampleSpecs();
+                  if (specs) pushMutation.mutate({ openBrowser: true, sampleRuns: specs });
+                }}
                 disabled={pushMutation.isPending}
                 className="inline-flex items-center gap-2 rounded bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
               >
@@ -556,7 +648,7 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
                 <p className="font-medium text-emerald-700">{syncSuccess}</p>
                 {syncedRuns.length > 0 && (
                   <p className="text-slate-600">
-                    Randomly chosen runs sent:{" "}
+                    Example runs sent:{" "}
                     {syncedRuns.map((sr, i) => (
                       <span key={`${sr.run_number}-${sr.run_id ?? i}`}>
                         {i > 0 && ", "}
@@ -728,6 +820,7 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
             )}
 
             <div className="mt-4 flex flex-col gap-4">
+              {renderExampleRunSelectors("modal")}
               <div className="rounded border border-slate-200 p-3 hover:border-blue-400">
                 <h4 className="font-medium text-sm text-slate-900">New project</h4>
                 <p className="text-xs text-slate-500 mt-1">
@@ -740,7 +833,8 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
                       setErrorMessage(UPLOAD_CANVAS_SIGN_IN_MESSAGE);
                       return;
                     }
-                    handoffMutation.mutate();
+                    const specs = buildSampleSpecs();
+                    if (specs) handoffMutation.mutate(specs);
                   }}
                   disabled={handoffMutation.isPending || linkMutation.isPending}
                   className="mt-2 inline-flex items-center gap-2 rounded bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
@@ -806,7 +900,10 @@ export function UploadCanvasPanel({ jobId }: UploadCanvasPanelProps) {
                       </span>
                       <button
                         type="button"
-                        onClick={() => linkMutation.mutate(proj.id)}
+                        onClick={() => {
+                          const specs = buildSampleSpecs();
+                          if (specs) linkMutation.mutate({ projectId: proj.id, sampleRuns: specs });
+                        }}
                         disabled={linkMutation.isPending}
                         className="rounded border border-slate-300 px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
                       >

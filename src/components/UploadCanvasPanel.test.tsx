@@ -117,6 +117,7 @@ describe("UploadCanvasPanel", () => {
     await waitFor(() => {
       expect(client.createUploadCanvasHandoff).toHaveBeenCalledWith(
         "batch-100",
+        [{ mode: "closest_to_1" }, { mode: "random" }],
       );
     });
     expect(await screen.findByText(/Simulation 123 of 10,000/)).toBeInTheDocument();
@@ -169,7 +170,10 @@ describe("UploadCanvasPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: /Create new project/i }));
 
     await waitFor(() => {
-      expect(client.createUploadCanvasHandoff).toHaveBeenCalledWith("batch-100");
+      expect(client.createUploadCanvasHandoff).toHaveBeenCalledWith(
+        "batch-100",
+        [{ mode: "closest_to_1" }, { mode: "random" }],
+      );
     });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.queryByText(/failed/i)).not.toBeInTheDocument();
@@ -566,5 +570,144 @@ describe("UploadCanvasPanel", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Settings/i }));
     expect(await screen.findByText(/Upload Canvas settings/i)).toBeInTheDocument();
+  });
+
+  it("defaults Example Run 1 to closest_to_1 and Example Run 2 to random and sends custom selections on handoff", async () => {
+    vi.mocked(client.getUploadCanvasSummary).mockResolvedValue({
+      job_id: "batch-100",
+      imacs_job_id: "imacs-uuid-1",
+      summary: null,
+    });
+    vi.mocked(client.createUploadCanvasHandoff).mockResolvedValue({
+      handoff_id: "h-custom",
+      url: "http://localhost:3000/?handoff=h-custom",
+      sample_runs: [
+        { run_id: 10042, run_number: 42, total_runs: 100, uf_max: 0.75 },
+        { run_id: 10088, run_number: 88, total_runs: 100, uf_max: 0.99 },
+      ],
+    });
+
+    renderPanel("batch-100");
+    await openChooser();
+
+    const run1Select = screen.getByLabelText(/Example Run 1/i) as HTMLSelectElement;
+    const run2Select = screen.getByLabelText(/Example Run 2/i) as HTMLSelectElement;
+    expect(run1Select.value).toBe("closest_to_1");
+    expect(run2Select.value).toBe("random");
+
+    fireEvent.change(run1Select, { target: { value: "run_number" } });
+    const run1Input = screen.getByLabelText(/Example Run 1 number/i);
+    fireEvent.change(run1Input, { target: { value: "42" } });
+
+    fireEvent.change(run2Select, { target: { value: "closest_to_1" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /Create new project/i }));
+
+    await waitFor(() => {
+      expect(client.createUploadCanvasHandoff).toHaveBeenCalledWith("batch-100", [
+        { mode: "run_number", run_number: 42 },
+        { mode: "closest_to_1" },
+      ]);
+    });
+  });
+
+  it("sends selected example runs when linking an existing project", async () => {
+    vi.mocked(client.getUploadCanvasSummary).mockResolvedValue({
+      job_id: "batch-100",
+      imacs_job_id: "imacs-uuid-1",
+      summary: null,
+    });
+    vi.mocked(client.searchUploadCanvasProjects).mockResolvedValue({
+      projects: [{ id: "proj-1", name: "Existing Project", mode: "timeEq" }],
+    });
+    vi.mocked(client.linkUploadCanvasProject).mockResolvedValue({
+      status: "linked",
+      project_id: "proj-1",
+      url: "http://localhost:3000/structural-fire?project=proj-1",
+      sample_runs: [],
+    });
+
+    renderPanel("batch-100");
+    await openChooser();
+
+    const run2Select = screen.getByLabelText(/Example Run 2/i);
+    fireEvent.change(run2Select, { target: { value: "closest_to_1" } });
+
+    const linkBtn = await screen.findByRole("button", { name: /Link & Open/i });
+    fireEvent.click(linkBtn);
+
+    await waitFor(() => {
+      expect(client.linkUploadCanvasProject).toHaveBeenCalledWith("batch-100", "proj-1", [
+        { mode: "closest_to_1" },
+        { mode: "closest_to_1" },
+      ]);
+    });
+  });
+
+  it("allows choosing example runs on a linked project and sends them on push", async () => {
+    vi.mocked(client.getUploadCanvasSummary).mockResolvedValue({
+      job_id: "batch-100",
+      imacs_job_id: "imacs-uuid-1",
+      summary: {
+        project_id: "proj-1",
+        project_name: "Linked Project",
+        last_sent_at: "2026-11-10T10:19:02.000Z",
+        outcome: null,
+      },
+    });
+    vi.mocked(client.pushUploadCanvasRun).mockResolvedValue({
+      status: "pushed",
+      project_id: "proj-1",
+      url: "http://localhost:3000/structural-fire?project=proj-1",
+      sample_runs: [
+        { run_id: 10005, run_number: 5, total_runs: 100, uf_max: 0.6 },
+        { run_id: 10015, run_number: 15, total_runs: 100, uf_max: 0.85 },
+      ],
+    });
+
+    renderPanel("batch-100");
+
+    const run1Select = (await screen.findByLabelText(/Example Run 1/i)) as HTMLSelectElement;
+    const run2Select = screen.getByLabelText(/Example Run 2/i) as HTMLSelectElement;
+    expect(run1Select.value).toBe("closest_to_1");
+    expect(run2Select.value).toBe("random");
+
+    fireEvent.change(run1Select, { target: { value: "random" } });
+    fireEvent.change(run2Select, { target: { value: "run_number" } });
+    fireEvent.change(screen.getByLabelText(/Example Run 2 number/i), {
+      target: { value: "15" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Update linked project/i }));
+
+    await waitFor(() => {
+      expect(client.pushUploadCanvasRun).toHaveBeenCalledWith("batch-100", [
+        { mode: "random" },
+        { mode: "run_number", run_number: 15 },
+      ]);
+    });
+  });
+
+  it("shows validation error when specific run number is empty and does not submit", async () => {
+    vi.mocked(client.getUploadCanvasSummary).mockResolvedValue({
+      job_id: "batch-100",
+      imacs_job_id: "imacs-uuid-1",
+      summary: {
+        project_id: "proj-1",
+        project_name: "Linked Project",
+        last_sent_at: "2026-11-10T10:19:02.000Z",
+        outcome: null,
+      },
+    });
+
+    renderPanel("batch-100");
+
+    const run1Select = await screen.findByLabelText(/Example Run 1/i);
+    fireEvent.change(run1Select, { target: { value: "run_number" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /Update linked project/i }));
+
+    expect(await screen.findByText(/enter a valid run number/i)).toBeInTheDocument();
+    expect(client.pushUploadCanvasRun).not.toHaveBeenCalled();
   });
 });
